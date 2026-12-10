@@ -1,5 +1,5 @@
 import express from 'express';
-import { getPublicConfigStatus } from '../config/env.ts';
+import { envConfig, getPublicConfigStatus } from '../config/env.ts';
 import { requireFirebaseAuth, verifyFirebaseIdToken } from '../middleware/auth.ts';
 import {
   createWagePaymentOrder,
