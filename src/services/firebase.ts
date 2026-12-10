@@ -5,29 +5,39 @@ import bundledFirebaseConfig from '../../firebase-applet-config.json';
 
 function cleanClientEnv(value: string | undefined): string {
   const trimmed = (value || '').trim();
-  if (!trimmed || /^(MY_|YOUR_|REPLACE_|<.+>)/i.test(trimmed)) {
+  if (!trimmed || /^(MY_|YOUR_|REPLACE_|<.+>|remixed-project-id)/i.test(trimmed)) {
     return '';
   }
   return trimmed;
 }
 
-const resolvedFirebaseConfig = {
-  apiKey: cleanClientEnv(import.meta.env.VITE_FIREBASE_API_KEY) || bundledFirebaseConfig.apiKey || '',
-  authDomain:
-    cleanClientEnv(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN) || bundledFirebaseConfig.authDomain || '',
-  projectId:
-    cleanClientEnv(import.meta.env.VITE_FIREBASE_PROJECT_ID) || bundledFirebaseConfig.projectId || '',
-  appId: cleanClientEnv(import.meta.env.VITE_FIREBASE_APP_ID) || bundledFirebaseConfig.appId || '',
-  messagingSenderId:
-    cleanClientEnv(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID) ||
-    bundledFirebaseConfig.messagingSenderId ||
-    '',
-};
+const hasProvisionedBundledConfig = Boolean(
+  cleanClientEnv(bundledFirebaseConfig.projectId) &&
+    cleanClientEnv(bundledFirebaseConfig.apiKey) &&
+    cleanClientEnv(bundledFirebaseConfig.appId),
+);
 
-const resolvedFirestoreDatabaseId =
-  cleanClientEnv(import.meta.env.VITE_FIREBASE_DATABASE_ID) ||
-  bundledFirebaseConfig.firestoreDatabaseId ||
-  '(default)';
+const resolvedFirebaseConfig = hasProvisionedBundledConfig
+  ? {
+      apiKey: cleanClientEnv(bundledFirebaseConfig.apiKey),
+      authDomain: cleanClientEnv(bundledFirebaseConfig.authDomain),
+      projectId: cleanClientEnv(bundledFirebaseConfig.projectId),
+      appId: cleanClientEnv(bundledFirebaseConfig.appId),
+      storageBucket: cleanClientEnv(bundledFirebaseConfig.storageBucket),
+      messagingSenderId: cleanClientEnv(bundledFirebaseConfig.messagingSenderId),
+    }
+  : {
+      apiKey: cleanClientEnv(import.meta.env.VITE_FIREBASE_API_KEY) || '',
+      authDomain: cleanClientEnv(import.meta.env.VITE_FIREBASE_AUTH_DOMAIN) || '',
+      projectId: cleanClientEnv(import.meta.env.VITE_FIREBASE_PROJECT_ID) || '',
+      appId: cleanClientEnv(import.meta.env.VITE_FIREBASE_APP_ID) || '',
+      storageBucket: cleanClientEnv(bundledFirebaseConfig.storageBucket) || '',
+      messagingSenderId: cleanClientEnv(import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID) || '',
+    };
+
+const resolvedFirestoreDatabaseId = hasProvisionedBundledConfig
+  ? cleanClientEnv(bundledFirebaseConfig.firestoreDatabaseId) || '(default)'
+  : cleanClientEnv(import.meta.env.VITE_FIREBASE_DATABASE_ID) || '(default)';
 
 const missingClientFirebaseVars: string[] = [];
 if (!resolvedFirebaseConfig.apiKey) missingClientFirebaseVars.push('VITE_FIREBASE_API_KEY');

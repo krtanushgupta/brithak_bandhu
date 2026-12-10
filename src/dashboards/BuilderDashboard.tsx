@@ -20,12 +20,15 @@ import {
   RefreshCw,
   Search,
   Shield,
+  ShieldAlert,
   Sparkles,
+  Star,
   Users,
   X,
 } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import {
+  batchVerifyAndLockAttendance,
   bootstrapConnectedSiteWorkspace,
   builderFlagPaymentUnderReview,
   builderReviewAttendance,
@@ -38,18 +41,44 @@ import {
   listAttendanceForRole,
   listContractorsForBuilder,
   listDisputesForRole,
+  listFeedbackEntriesForUser,
   listMessagesForUser,
+  listNotificationsForUser,
   listPaymentEventsForRole,
   listPaymentsForRole,
   listProjectsForRole,
   listWorkRecordsForRole,
+  markNotificationRead,
   sendMessageRecord,
   updateDisputeMediation,
   updateProjectMeta,
 } from '../services/firestoreService';
 import { runAgnesMediationApi } from '../services/apiClient';
 import { AgnesDrawer } from '../components/AgnesDrawer';
-import { AgnesFloatingCompanion, AgnesMascot, deriveAgnesSystemState } from '../components/agnes';
+import { AdminCashAuditPanel } from '../components/AdminCashAuditPanel';
+import { BuilderCashPaymentPanel } from '../components/BuilderCashPaymentPanel';
+import { DemoPersonaSwitcher } from '../components/DemoPersonaSwitcher';
+import { FeedbackDashboardPanel } from '../components/FeedbackDashboardPanel';
+import { OperationalIntelligencePanel } from '../components/OperationalIntelligencePanel';
+import { UnifiedNotificationCenter } from '../components/UnifiedNotificationCenter';
+import {
+  analyzeOperationalAnomalies,
+  buildInitialSimulatedFaceEvents,
+  type SimulatedFaceVerificationEvent,
+} from '../utils/attendanceIntelligence';
+import { computeFeedbackAnalytics } from '../utils/feedbackAnalytics';
+import { computeWageReconciliation } from '../utils/wageLedger';
+import {
+  validateBoundedText,
+  validateProjectBudgetInr,
+  validateSiteCode,
+} from '../utils/smartFormValidation';
+import {
+  AgnesFloatingCompanion,
+  AgnesMascot,
+  deriveAgnesSystemState,
+  useAgnesHoverContext,
+} from '../components/agnes';
 import { EraSwitcher } from '../components/EraSwitcher';
 import { useVisualEra } from '../hooks/useVisualEra';
 import { StatusText } from '../components/StatusText';
@@ -74,7 +103,9 @@ import type {
   AttendanceRecord,
   ContractorProfile,
   DisputeRecord,
+  FeedbackEntryRecord,
   MessageRecord,
+  NotificationRecord,
   PaymentEvent,
   PaymentRecord,
   ProjectRecord,
@@ -82,10 +113,29 @@ import type {
   WorkRecord,
 } from '../types';
 
-type BuilderTab = 'overview' | 'projects' | 'audit' | 'payments' | 'disputes' | 'messages';
+type BuilderTab =
+  | 'overview'
+  | 'projects'
+  | 'audit'
+  | 'payments'
+  | 'cash_admin'
+  | 'disputes'
+  | 'messages'
+  | 'feedback';
 
 export function BuilderDashboard() {
-  const { firebaseUser, account, isAdminUser, activeRole, setPreviewRole, logout } = useAuth();
+  const {
+    firebaseUser,
+    activeUid,
+    isAdmin,
+    account,
+    privatePii,
+    canSwitchDemoPersonas,
+    activeDemoPersona,
+    setDemoPersona,
+    logout,
+  } = useAuth();
+  const hoverCtx = useAgnesHoverContext();
   const { era } = useVisualEra();
   const [tab, setTab] = useState<BuilderTab>('overview');
   const [selectedProjectId, setSelectedProjectId] = useState<string>('all');
@@ -112,6 +162,12 @@ export function BuilderDashboard() {
   const [agnesCases, setAgnesCases] = useState<AgnesCaseRecord[]>([]);
   const [agnesLogs, setAgnesLogs] = useState<AgnesAuditLogRecord[]>([]);
   const [messages, setMessages] = useState<MessageRecord[]>([]);
+  const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
+  const [feedbackEntries, setFeedbackEntries] = useState<FeedbackEntryRecord[]>([]);
+  const [batchLocking, setBatchLocking] = useState(false);
+  const [simulatedFaceEvents, setSimulatedFaceEvents] = useState<SimulatedFaceVerificationEvent[]>(
+    () => buildInitialSimulatedFaceEvents(),
+  );
 
   // New Project form
   const [projName, setProjName] = useState('');
@@ -133,22 +189,28 @@ export function BuilderDashboard() {
   const uid = firebaseUser?.uid || '';
 
   const loadData = useCallback(async () => {
-    if (!uid) return;
+    if (!uid) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
-      const [proj, ctrs, asgn, att, wrk, pay, pevt, disp, cases, logs, msgs] = await Promise.all([
-        listProjectsForRole(uid, 'builder'),
-        listContractorsForBuilder(uid),
-        listAssignmentsForRole(uid, 'builder'),
-        listAttendanceForRole(uid, 'builder'),
-        listWorkRecordsForRole(uid, 'builder'),
-        listPaymentsForRole(uid, 'builder'),
-        listPaymentEventsForRole(uid, 'builder'),
-        listDisputesForRole(uid, 'builder'),
-        listAgnesCasesForRole(uid, 'builder'),
-        listAgnesAuditLogs(uid),
-        listMessagesForUser(uid),
-      ]);
+      const [proj, ctrs, asgn, att, wrk, pay, pevt, disp, cases, logs, msgs, fbks, notifs] =
+        await Promise.all([
+          listProjectsForRole(uid, 'builder'),
+          listContractorsForBuilder(uid),
+          listAssignmentsForRole(uid, 'builder'),
+          listAttendanceForRole(uid, 'builder'),
+          listWorkRecordsForRole(uid, 'builder'),
+          listPaymentsForRole(uid, 'builder'),
+          listPaymentEventsForRole(uid, 'builder'),
+          listDisputesForRole(uid, 'builder'),
+          listAgnesCasesForRole(uid, 'builder'),
+          listAgnesAuditLogs(uid),
+          listMessagesForUser(uid),
+          listFeedbackEntriesForUser(uid).catch(() => []),
+          listNotificationsForUser(uid).catch(() => []),
+        ]);
       setProjects(proj);
       setContractors(ctrs);
       setAssignments(asgn);
@@ -160,6 +222,8 @@ export function BuilderDashboard() {
       setAgnesCases(cases);
       setAgnesLogs(logs);
       setMessages(msgs);
+      setFeedbackEntries(fbks);
+      setNotifications(notifs);
       if (proj[0] && !linkProjectId) setLinkProjectId(proj[0].id);
       if (proj[0] && !msgProjectId) setMsgProjectId(proj[0].id);
       if (ctrs[0] && !msgRecipientId) setMsgRecipientId(ctrs[0].userId);
@@ -218,6 +282,52 @@ export function BuilderDashboard() {
     [disputes, effectiveProjectFilter],
   );
 
+  const wageReconciliation = useMemo(
+    () => computeWageReconciliation(scopedAttendance, scopedPayments, scopedAssignments),
+    [scopedAttendance, scopedPayments, scopedAssignments],
+  );
+
+  const operationalAnomalies = useMemo(
+    () =>
+      analyzeOperationalAnomalies({
+        assignments: scopedAssignments,
+        attendance: scopedAttendance,
+        workRecords: scopedWorkRecords,
+        payments: scopedPayments,
+        disputes: scopedDisputes,
+      }),
+    [scopedAssignments, scopedAttendance, scopedWorkRecords, scopedPayments, scopedDisputes],
+  );
+
+  const unlockableShiftIds = useMemo(
+    () =>
+      scopedAttendance
+        .filter((a) => !a.locked && a.status !== 'Verified' && a.status !== 'Flagged')
+        .map((a) => a.id),
+    [scopedAttendance],
+  );
+
+  const handleBatchLockPendingShifts = async () => {
+    if (unlockableShiftIds.length === 0) return;
+    setBatchLocking(true);
+    setFeedback(null);
+    try {
+      const count = await batchVerifyAndLockAttendance(unlockableShiftIds);
+      setFeedback({
+        type: 'ok',
+        text: `Verified and permanently wage-locked ${count} pending shift${count === 1 ? '' : 's'} in Firestore.`,
+      });
+      await loadData();
+    } catch (err) {
+      setFeedback({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Batch wage lock failed.',
+      });
+    } finally {
+      setBatchLocking(false);
+    }
+  };
+
   const inspectedProject = useMemo(
     () => (inspectProjectId ? projects.find((p) => p.id === inspectProjectId) || null : null),
     [inspectProjectId, projects],
@@ -273,6 +383,11 @@ export function BuilderDashboard() {
     effectiveProjectFilter,
   ]);
 
+  const feedbackAnalytics = useMemo(
+    () => computeFeedbackAnalytics(feedbackEntries),
+    [feedbackEntries],
+  );
+
   const agnesSystemState = useMemo(
     () =>
       deriveAgnesSystemState({
@@ -285,8 +400,11 @@ export function BuilderDashboard() {
         flaggedAttendanceCount: scopedAttendance.filter((a) => a.status === 'Flagged').length,
         unverifiedShiftsCount: kpis.unverifiedAttendance,
         pendingWorkApprovalsCount: kpis.pendingWorkApprovals,
+        averageFeedbackRating:
+          feedbackAnalytics.totalCount > 0 ? feedbackAnalytics.averageRating : null,
+        lowFeedbackCount: feedbackAnalytics.lowRatingCount,
       }),
-    [feedback, kpis, scopedPayments, scopedAttendance],
+    [feedback, kpis, scopedPayments, scopedAttendance, feedbackAnalytics],
   );
 
   // Site-wise workforce distribution slices
@@ -570,7 +688,10 @@ export function BuilderDashboard() {
       icon: FileCheck2,
       count: kpis.pendingApprovals || undefined,
     },
-    { id: 'payments', label: 'Wage Expenditure', icon: CreditCard },
+    { id: 'payments', label: 'Wage & Cash Payouts', icon: CreditCard },
+    ...(isAdmin
+      ? [{ id: 'cash_admin' as const, label: 'Cash Audit (Admin)', icon: ShieldAlert }]
+      : []),
     {
       id: 'disputes',
       label: 'Disputes & Agnes',
@@ -578,7 +699,26 @@ export function BuilderDashboard() {
       count: kpis.openDisputes || undefined,
     },
     { id: 'messages', label: 'Contractor Comms', icon: MessageSquare },
+    {
+      id: 'feedback',
+      label: 'Feedback & Mood',
+      icon: Star,
+      count: feedbackEntries.length || undefined,
+    },
   ];
+
+  const builderNavHoverDetail: Record<BuilderTab, string> = {
+    overview: 'View portfolio-wide site KPIs, wage run-rates, pending locks, and Agnes alerts.',
+    projects: 'Register construction sites, link contractors, and drill into site-level workforce.',
+    audit: 'Verify shift attendance to permanently lock wages against retroactive contractor edits.',
+    payments:
+      'Initiate two-stage OTP-verified Cash Payments and review Razorpay wage disbursements.',
+    cash_admin:
+      'Admin audit portal for all cash payments, Twilio SMS delivery logs, and worker disputes.',
+    disputes: 'Inspect worker wage/attendance disputes and run neutral Agnes AI mediation.',
+    messages: 'Send direct operational directives to authorized site contractors.',
+    feedback: 'Track persisted site ratings, category scores, and rating-driven Agnes mood.',
+  };
 
   return (
     <div
@@ -612,6 +752,15 @@ export function BuilderDashboard() {
                     setInspectProjectId(null);
                     setTab(item.id);
                   }}
+                  onMouseEnter={() =>
+                    hoverCtx?.scheduleHoverExplanation({
+                      id: `builder-nav-${item.id}`,
+                      title: item.label,
+                      detail: builderNavHoverDetail[item.id],
+                      state: item.id === 'disputes' && kpis.openDisputes > 0 ? 'warning' : 'listening',
+                    })
+                  }
+                  onMouseLeave={() => hoverCtx?.clearHoverExplanation(`builder-nav-${item.id}`)}
                   className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
                     active
                       ? 'bg-red-600/18 text-white border border-red-500/40'
@@ -733,33 +882,59 @@ export function BuilderDashboard() {
                 </div>
               )}
 
-              {isAdminUser && (
-                <div className="hidden xl:flex items-center gap-1 bg-white/[0.05] backdrop-blur-md border border-white/[0.11] rounded-xl p-1">
-                  {(['builder', 'contractor', 'worker'] as const).map((r) => (
-                    <button
-                      key={r}
-                      type="button"
-                      onClick={() => setPreviewRole(r)}
-                      className={`px-2.5 py-1 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                        activeRole === r
-                          ? 'bg-red-600 text-white'
-                          : 'text-zinc-400 hover:text-white'
-                      }`}
-                    >
-                      {r.charAt(0).toUpperCase() + r.slice(1)}
-                    </button>
-                  ))}
+              {canSwitchDemoPersonas && (
+                <div className="hidden xl:flex">
+                  <DemoPersonaSwitcher
+                    activePersona={activeDemoPersona}
+                    onSelect={setDemoPersona}
+                    theme="dark"
+                  />
                 </div>
               )}
 
-              <MagneticButton
-                type="button"
-                onClick={() => setCreateModal('project')}
-                className="min-h-[36px] px-3.5 bg-red-600 hover:bg-red-500 text-white text-xs font-semibold rounded-xl inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+              <UnifiedNotificationCenter
+                theme="dark"
+                role="builder"
+                notifications={notifications}
+                onMarkNotificationRead={(id) => {
+                  void markNotificationRead(id).then(() => loadData());
+                }}
+                simulatedFaceEvents={simulatedFaceEvents}
+                onSimulatedFaceEventsChange={setSimulatedFaceEvents}
+                attendance={scopedAttendance}
+                onReviewAttendance={() => {
+                  setInspectProjectId(null);
+                  setTab('audit');
+                }}
+                onNavigateCategory={(cat) => {
+                  setInspectProjectId(null);
+                  if (cat === 'Payment') setTab('payments');
+                  else if (cat === 'Dispute') setTab('disputes');
+                  else setTab('audit');
+                }}
+              />
+
+              <div
+                onMouseEnter={() =>
+                  hoverCtx?.scheduleHoverExplanation({
+                    id: 'builder-new-project',
+                    title: 'Register New Construction Site',
+                    detail:
+                      'Creates a Builder-owned project in Firestore with site code, location, and budget so contractors and crews can be assigned safely.',
+                    state: 'listening',
+                  })
+                }
+                onMouseLeave={() => hoverCtx?.clearHoverExplanation('builder-new-project')}
               >
-                <Plus className="w-3.5 h-3.5" />
-                <span>New Project</span>
-              </MagneticButton>
+                <MagneticButton
+                  type="button"
+                  onClick={() => setCreateModal('project')}
+                  className="min-h-[36px] px-3.5 bg-red-600 hover:bg-red-500 text-white text-xs font-semibold rounded-xl inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>New Project</span>
+                </MagneticButton>
+              </div>
 
               <button
                 type="button"
@@ -1402,6 +1577,17 @@ export function BuilderDashboard() {
                       />
                     </div>
                   </section>
+
+                  <OperationalIntelligencePanel
+                    theme="dark"
+                    anomalies={operationalAnomalies}
+                    onInspectCategory={(cat) => {
+                      if (cat === 'Payment Risk') setTab('payments');
+                      else if (cat === 'Dispute Escalation') setTab('disputes');
+                      else setTab('audit');
+                    }}
+                    onAskAgnes={() => setAgnesOpen(true)}
+                  />
                 </motion.div>
               )}
 
@@ -1611,6 +1797,70 @@ export function BuilderDashboard() {
                     </div>
                   </div>
 
+                  {/* Wage Protection & Batch Wage-Lock Control Bar */}
+                  <div className="p-5 rounded-2xl bb-glass-dark border border-white/[0.09] space-y-4">
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 flex-1">
+                        <div className="p-3 rounded-xl bg-white/[0.03] border border-white/[0.07]">
+                          <div className="text-[11px] text-zinc-400">Logged Shift Wages</div>
+                          <div className="font-mono text-lg font-bold text-white tabular-nums">
+                            ₹{wageReconciliation.totalLoggedInr.toLocaleString('en-IN')}
+                          </div>
+                          <div className="text-[10px] text-zinc-500">
+                            Skilled ₹{wageReconciliation.skilledWagesInr.toLocaleString('en-IN')} ·
+                            Dihadi ₹{wageReconciliation.dihadiWagesInr.toLocaleString('en-IN')}
+                          </div>
+                        </div>
+                        <div className="p-3 rounded-xl bg-emerald-500/[0.08] border border-emerald-500/25">
+                          <div className="text-[11px] text-emerald-300">Permanently Locked</div>
+                          <div className="font-mono text-lg font-bold text-emerald-300 tabular-nums">
+                            ₹{wageReconciliation.lockedWagesInr.toLocaleString('en-IN')}
+                          </div>
+                          <div className="text-[10px] text-emerald-400/80">
+                            {wageReconciliation.lockedShiftCount} immutable shift
+                            {wageReconciliation.lockedShiftCount === 1 ? '' : 's'}
+                          </div>
+                        </div>
+                        <div className="p-3 rounded-xl bg-amber-500/[0.08] border border-amber-500/25">
+                          <div className="text-[11px] text-amber-300">Awaiting Wage-Lock</div>
+                          <div className="font-mono text-lg font-bold text-amber-300 tabular-nums">
+                            ₹{wageReconciliation.unlockedPendingInr.toLocaleString('en-IN')}
+                          </div>
+                          <div className="text-[10px] text-amber-400/80">
+                            {wageReconciliation.unlockedShiftCount} open shift
+                            {wageReconciliation.unlockedShiftCount === 1 ? '' : 's'}
+                          </div>
+                        </div>
+                        <div className="p-3 rounded-xl bg-white/[0.03] border border-white/[0.07]">
+                          <div className="text-[11px] text-zinc-400">Net Unpaid Balance</div>
+                          <div className="font-mono text-lg font-bold text-white tabular-nums">
+                            ₹{wageReconciliation.netUnpaidBalanceInr.toLocaleString('en-IN')}
+                          </div>
+                          <div className="text-[10px] text-zinc-500">
+                            Paid ₹{wageReconciliation.paidOutInr.toLocaleString('en-IN')} · Queued ₹
+                            {wageReconciliation.pendingPayoutInr.toLocaleString('en-IN')}
+                          </div>
+                        </div>
+                      </div>
+
+                      {unlockableShiftIds.length > 0 && (
+                        <button
+                          type="button"
+                          disabled={batchLocking}
+                          onClick={handleBatchLockPendingShifts}
+                          className="min-h-[44px] px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-semibold inline-flex items-center justify-center gap-2 shrink-0 cursor-pointer transition-colors"
+                        >
+                          <Lock className="w-4 h-4" />
+                          <span>
+                            {batchLocking
+                              ? 'Locking Shifts...'
+                              : `Verify & Lock All ${unlockableShiftIds.length} Pending (₹${wageReconciliation.unlockedPendingInr.toLocaleString('en-IN')})`}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
                   <div className="p-6 rounded-2xl bb-glass-dark space-y-4">
                     <div className="flex items-center justify-between">
                       <h3 className="font-display text-base font-bold text-white">
@@ -1737,7 +1987,7 @@ export function BuilderDashboard() {
                 </motion.div>
               )}
 
-              {/* TAB 4: WAGE EXPENDITURE & RAZORPAY COMPLIANCE LEDGER */}
+              {/* TAB 4: WAGE EXPENDITURE & TWO-STAGE CASH PAYMENT VERIFICATION */}
               {tab === 'payments' && (
                 <motion.div
                   key="builder-payments"
@@ -1747,6 +1997,15 @@ export function BuilderDashboard() {
                   transition={{ duration: 0.26, ease: BB_EASE }}
                   className="space-y-6"
                 >
+                  <BuilderCashPaymentPanel
+                    activeUid={activeUid}
+                    builderName={account?.displayName || 'Authorized Site Builder'}
+                    defaultPhone={privatePii?.phone}
+                    canSwitchDemoPersonas={canSwitchDemoPersonas}
+                    projects={scopedProjects}
+                    assignments={scopedAssignments}
+                  />
+
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
                     <div className="lg:col-span-5">
                       <WageExpenditureSummary
@@ -1890,6 +2149,19 @@ export function BuilderDashboard() {
                       </div>
                     )}
                   </div>
+                </motion.div>
+              )}
+
+              {/* ADMIN TAB: CASH PAYMENT VERIFICATION & DISPUTE AUDIT PORTAL */}
+              {tab === 'cash_admin' && isAdmin && (
+                <motion.div
+                  key="builder-cash-admin"
+                  initial={{ opacity: 0, y: 12 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -8 }}
+                  transition={{ duration: 0.26, ease: BB_EASE }}
+                >
+                  <AdminCashAuditPanel />
                 </motion.div>
               )}
 
@@ -2106,6 +2378,28 @@ export function BuilderDashboard() {
                   </div>
                 </motion.div>
               )}
+
+              {/* TAB 7: FEEDBACK INTELLIGENCE & RATING-DRIVEN MASCOT MOOD */}
+              {!inspectProjectId && tab === 'feedback' && (
+                <motion.div
+                  key="builder-feedback"
+                  initial={{ opacity: 0, y: 12 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -8 }}
+                  transition={{ duration: 0.26, ease: BB_EASE }}
+                >
+                  <FeedbackDashboardPanel
+                    uid={uid}
+                    authorName={account?.displayName || 'Builder'}
+                    authorRole="builder"
+                    authorPersona="builder"
+                    projects={projects}
+                    entries={feedbackEntries}
+                    onSubmitted={loadData}
+                    theme="dark"
+                  />
+                </motion.div>
+              )}
             </AnimatePresence>
           )}
         </main>
@@ -2156,7 +2450,21 @@ export function BuilderDashboard() {
                     required
                     placeholder="e.g., Meridian Commercial Tower"
                     value={projName}
-                    onChange={(e) => setProjName(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setProjName(val);
+                      const check = validateBoundedText(val, 'Project name', 2, 140);
+                      if (check.message) {
+                        hoverCtx?.setValidationReaction({
+                          fieldId: 'builder-proj-name',
+                          state: check.agnesState,
+                          message: check.message,
+                        });
+                      } else {
+                        hoverCtx?.clearValidationReaction('builder-proj-name');
+                      }
+                    }}
+                    onBlur={() => hoverCtx?.clearValidationReaction('builder-proj-name')}
                     className="w-full bg-[#16161C] border border-white/10 rounded-lg px-3.5 py-2.5 text-sm text-white"
                   />
                 </div>
@@ -2167,7 +2475,21 @@ export function BuilderDashboard() {
                     required
                     placeholder="e.g., Outer Ring Road, Bengaluru"
                     value={projLocation}
-                    onChange={(e) => setProjLocation(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setProjLocation(val);
+                      const check = validateBoundedText(val, 'Site location', 2, 200);
+                      if (check.message) {
+                        hoverCtx?.setValidationReaction({
+                          fieldId: 'builder-proj-loc',
+                          state: check.agnesState,
+                          message: check.message,
+                        });
+                      } else {
+                        hoverCtx?.clearValidationReaction('builder-proj-loc');
+                      }
+                    }}
+                    onBlur={() => hoverCtx?.clearValidationReaction('builder-proj-loc')}
                     className="w-full bg-[#16161C] border border-white/10 rounded-lg px-3.5 py-2.5 text-sm text-white"
                   />
                 </div>
@@ -2179,9 +2501,36 @@ export function BuilderDashboard() {
                       required
                       placeholder="CR-01"
                       value={projCode}
-                      onChange={(e) => setProjCode(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setProjCode(val);
+                        const check = validateSiteCode(val);
+                        if (check.message) {
+                          hoverCtx?.setValidationReaction({
+                            fieldId: 'builder-proj-code',
+                            state: check.agnesState,
+                            message: check.message,
+                          });
+                        } else {
+                          hoverCtx?.clearValidationReaction('builder-proj-code');
+                        }
+                      }}
+                      onBlur={() => hoverCtx?.clearValidationReaction('builder-proj-code')}
                       className="w-full bg-[#16161C] border border-white/10 rounded-lg px-3 py-2.5 text-sm font-mono uppercase text-white"
                     />
+                    {projCode.trim().length > 0 && (
+                      <p
+                        className={`text-[11px] ${
+                          validateSiteCode(projCode).severity === 'error'
+                            ? 'text-rose-400'
+                            : validateSiteCode(projCode).severity === 'warning'
+                              ? 'text-amber-300'
+                              : 'text-emerald-400'
+                        }`}
+                      >
+                        {validateSiteCode(projCode).message}
+                      </p>
+                    )}
                   </div>
                   <div className="space-y-1.5">
                     <label className="block text-xs text-zinc-400">Budget (INR ₹)</label>
@@ -2190,9 +2539,36 @@ export function BuilderDashboard() {
                       required
                       min={0}
                       value={projBudget}
-                      onChange={(e) => setProjBudget(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setProjBudget(val);
+                        const check = validateProjectBudgetInr(val);
+                        if (check.message) {
+                          hoverCtx?.setValidationReaction({
+                            fieldId: 'builder-proj-budget',
+                            state: check.agnesState,
+                            message: check.message,
+                          });
+                        } else {
+                          hoverCtx?.clearValidationReaction('builder-proj-budget');
+                        }
+                      }}
+                      onBlur={() => hoverCtx?.clearValidationReaction('builder-proj-budget')}
                       className="w-full bg-[#16161C] border border-white/10 rounded-lg px-3 py-2.5 text-sm font-mono tabular-nums text-white"
                     />
+                    {projBudget.trim().length > 0 && (
+                      <p
+                        className={`text-[11px] ${
+                          validateProjectBudgetInr(projBudget).severity === 'error'
+                            ? 'text-rose-400'
+                            : validateProjectBudgetInr(projBudget).severity === 'warning'
+                              ? 'text-amber-300'
+                              : 'text-emerald-400'
+                        }`}
+                      >
+                        {validateProjectBudgetInr(projBudget).message}
+                      </p>
+                    )}
                   </div>
                 </div>
                 <div className="flex justify-end gap-2 pt-2">

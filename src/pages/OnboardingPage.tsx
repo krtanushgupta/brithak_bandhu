@@ -1,6 +1,6 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { motion } from 'motion/react';
-import { ArrowRight, Building2, HardHat, Loader2, LogOut, Users } from 'lucide-react';
+import { ArrowRight, Building2, HardHat, Loader2, LogOut, UserCheck, Users } from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { registerUserAccount } from '../services/firestoreService';
 import { confirmRegistrationPhoneProofApi } from '../services/apiClient';
@@ -15,49 +15,126 @@ import {
   TwilioVerifyOtpCard,
   type VerifiedPhoneState,
 } from '../components/TwilioVerifyOtpCard';
-import { AgnesFloatingCompanion } from '../components/agnes';
+import { AgnesFloatingCompanion, useAgnesHoverContext } from '../components/agnes';
 import { useVisualEra } from '../hooks/useVisualEra';
+import {
+  validateBoundedText,
+  validateDailyWageInr,
+  validateIndianPhoneE164,
+} from '../utils/smartFormValidation';
+
+type OnboardingPersonaChoice = 'skilled_worker' | 'dihadi_worker' | 'contractor' | 'builder';
 
 export function OnboardingPage() {
   const { firebaseUser, logout, refreshAccount, configStatus } = useAuth();
   const { era } = useVisualEra();
-  const [role, setRole] = useState<AccountRole>('worker');
+  const hoverCtx = useAgnesHoverContext();
+  const [personaChoice, setPersonaChoice] = useState<OnboardingPersonaChoice>('skilled_worker');
   const [displayName, setDisplayName] = useState(firebaseUser?.displayName || '');
   const [organization, setOrganization] = useState('');
-  const [trade, setTrade] = useState('Masonry & Civil');
-  const [dailyWageInr, setDailyWageInr] = useState('750');
+  const [trade, setTrade] = useState('Structural Steel & Bar Bending');
+  const [skillsInput, setSkillsInput] = useState('Rebar Tying, Stirrup Bending, Blueprint Reading');
+  const [experienceYears, setExperienceYears] = useState('5');
+  const [workProfileSummary, setWorkProfileSummary] = useState('');
+  const [dailyWageInr, setDailyWageInr] = useState('950');
   const [phone, setPhone] = useState(firebaseUser?.phoneNumber || '+91');
   const [city, setCity] = useState('Bengaluru');
   const [verifiedPhone, setVerifiedPhone] = useState<VerifiedPhoneState | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const role: AccountRole =
+    personaChoice === 'builder'
+      ? 'builder'
+      : personaChoice === 'contractor'
+        ? 'contractor'
+        : 'worker';
+  const isDihadiMode = personaChoice === 'dihadi_worker';
+
+  const nameValidation = useMemo(
+    () => validateBoundedText(displayName, 'Full name', 2, 100),
+    [displayName],
+  );
+  const orgValidation = useMemo(
+    () =>
+      role !== 'worker'
+        ? validateBoundedText(
+            organization,
+            role === 'builder' ? 'Company name' : 'Contracting firm',
+            2,
+            120,
+          )
+        : null,
+    [organization, role],
+  );
+  const wageValidation = useMemo(
+    () => (role === 'worker' ? validateDailyWageInr(dailyWageInr) : null),
+    [dailyWageInr, role],
+  );
+  const phoneValidation = useMemo(() => validateIndianPhoneE164(phone), [phone]);
+
   if (!firebaseUser) return null;
 
   const isWorkerLight = role === 'worker';
   const requiresPhoneOtp = role === 'worker' || role === 'contractor';
 
-  const handleSelectRole = (nextRole: AccountRole) => {
-    if (nextRole === role) return;
-    setRole(nextRole);
+  const handleSelectPersona = (nextPersona: OnboardingPersonaChoice) => {
+    if (nextPersona === personaChoice) return;
+    const prevRole = role;
+    const nextRole: AccountRole =
+      nextPersona === 'builder'
+        ? 'builder'
+        : nextPersona === 'contractor'
+          ? 'contractor'
+          : 'worker';
+    setPersonaChoice(nextPersona);
     setError(null);
-    // Reset Twilio Verify proof if switching role (proof is role-bound on the server),
-    // keeping Firebase Phone Auth pre-verification intact.
-    if (verifiedPhone && verifiedPhone.source !== 'firebase_phone_auth') {
+
+    if (nextPersona === 'dihadi_worker') {
+      setTrade('Daily-Wage Dihadi Helper (Zero-Profile)');
+      setDailyWageInr('650');
+    } else if (nextPersona === 'skilled_worker') {
+      if (trade.toLowerCase().includes('dihadi')) {
+        setTrade('Structural Steel & Bar Bending');
+      }
+      if (dailyWageInr === '650') {
+        setDailyWageInr('950');
+      }
+    }
+
+    // Reset Twilio Verify proof only if switching underlying AccountRole
+    if (nextRole !== prevRole && verifiedPhone && verifiedPhone.source !== 'firebase_phone_auth') {
       setVerifiedPhone(null);
     }
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!displayName.trim()) {
-      setError('Please enter your full name.');
+    if (!nameValidation.valid) {
+      setError(nameValidation.message || 'Please enter your full name.');
+      hoverCtx?.setValidationReaction({
+        fieldId: 'onboarding-name',
+        state: 'error',
+        message: nameValidation.message || 'Enter your full name to register.',
+      });
+      return;
+    }
+
+    if (role === 'worker' && wageValidation && !wageValidation.valid) {
+      setError(wageValidation.message);
+      hoverCtx?.setValidationReaction({
+        fieldId: 'onboarding-wage',
+        state: 'error',
+        message: wageValidation.message,
+      });
       return;
     }
 
     if (requiresPhoneOtp && !verifiedPhone) {
       setError(
-        `Please verify your mobile number via 6-digit SMS OTP before completing ${role} registration.`,
+        `Please verify your mobile number via 6-digit SMS OTP before completing ${
+          isDihadiMode ? 'profile-less dihadi worker' : role
+        } registration.`,
       );
       return;
     }
@@ -83,20 +160,47 @@ export function OnboardingPage() {
         phoneVerificationAttestation = serverProof.phoneVerificationAttestation;
       }
 
+      const parsedSkills =
+        role === 'worker' && !isDihadiMode
+          ? skillsInput
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean)
+              .slice(0, 15)
+          : undefined;
+      const parsedExp =
+        role === 'worker' && !isDihadiMode
+          ? Math.max(0, Math.min(60, Math.round(Number(experienceYears) || 0)))
+          : undefined;
+
       await registerUserAccount({
         uid: firebaseUser.uid,
         displayName: displayName.trim(),
         email: firebaseUser.email || '',
         accountType: role,
-        organization:
-          role === 'worker' ? 'Independent Worker' : organization.trim() || 'Site Operations',
-        trade: role === 'builder' ? 'Project Management' : trade.trim() || 'General Construction',
+        organization: isDihadiMode
+          ? 'Daily-Wage Dihadi (Zero-Profile Instant Entry)'
+          : role === 'worker'
+            ? 'Independent Skilled Worker'
+            : organization.trim() || 'Site Operations',
+        trade:
+          role === 'builder'
+            ? 'Project Management'
+            : isDihadiMode
+              ? 'Daily-Wage Dihadi Helper (Zero-Profile)'
+              : trade.trim() || 'General Construction',
+        workerCategory:
+          role === 'worker' ? (isDihadiMode ? 'profileless_dihadi' : 'skilled') : undefined,
+        skills: parsedSkills,
+        experienceYears: parsedExp,
+        workProfileSummary:
+          role === 'worker' && !isDihadiMode ? workProfileSummary.trim() : undefined,
         phone: trustedPhoneE164,
         phoneVerified,
         phoneVerifiedAt,
         phoneVerificationAttestation,
-        city: city.trim(),
-        dailyWageInr: Number(dailyWageInr) || 750,
+        city: city.trim() || 'Bengaluru',
+        dailyWageInr: isDihadiMode ? Number(dailyWageInr) || 650 : Number(dailyWageInr) || 950,
       });
       await refreshAccount();
     } catch (err) {
@@ -203,35 +307,60 @@ export function OnboardingPage() {
                 </div>
               )}
 
-              {/* Role Selection */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {/* Role Selection (4 Personas: Skilled Worker, Profile-Less Dihadi, Contractor, Builder) */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {[
                   {
-                    id: 'worker' as const,
-                    label: 'Worker',
-                    desc: 'Bright light portal · wages, attendance & receipts',
+                    id: 'skilled_worker' as const,
+                    label: 'Skilled Worker',
+                    desc: 'Structured trade profile · verified wages, OTP shifts & receipts',
+                    hover:
+                      'Choose Skilled Worker for trades like Bar Bending, Masonry, or Electrical with structured skill rates and verified shift logs.',
+                    icon: UserCheck,
+                  },
+                  {
+                    id: 'dihadi_worker' as const,
+                    label: 'Profile-Less Dihadi Worker',
+                    desc: 'Zero-profile instant entry · name + phone OTP only, ₹650/day protected',
+                    hover:
+                      'Zero-profile daily-wage mode: no CV, no trade certificates, no long forms — still receives locked daily wages and Agnes support.',
                     icon: HardHat,
                   },
                   {
                     id: 'contractor' as const,
                     label: 'Contractor',
-                    desc: 'CODE RED glass · crews, OTP & Razorpay payouts',
+                    desc: 'CODE RED glass · crews, Attendance OTP & Razorpay payouts',
+                    hover:
+                      'Contractor command desk for managing both Skilled and Dihadi crews, issuing 6-digit Attendance OTPs, and settling wages.',
                     icon: Users,
                   },
                   {
                     id: 'builder' as const,
                     label: 'Builder',
-                    desc: 'CODE RED glass · projects, audits & compliance',
+                    desc: 'CODE RED glass · sites, permanent wage locks & Agnes audit',
+                    hover:
+                      'Builder oversight workspace for site registration, permanent shift wage locking, and neutral dispute resolution.',
                     icon: Building2,
                   },
                 ].map((item) => {
                   const Icon = item.icon;
-                  const active = role === item.id;
+                  const active = personaChoice === item.id;
                   return (
                     <button
                       key={item.id}
                       type="button"
-                      onClick={() => handleSelectRole(item.id)}
+                      onClick={() => handleSelectPersona(item.id)}
+                      onMouseEnter={() =>
+                        hoverCtx?.scheduleHoverExplanation({
+                          id: `onboard-persona-${item.id}`,
+                          title: item.label,
+                          detail: item.hover,
+                          state: item.id === 'dihadi_worker' ? 'greeting' : 'listening',
+                        })
+                      }
+                      onMouseLeave={() =>
+                        hoverCtx?.clearHoverExplanation(`onboard-persona-${item.id}`)
+                      }
                       className={`p-4 rounded-xl border text-left transition-all duration-200 space-y-2 cursor-pointer ${
                         isWorkerLight
                           ? active
@@ -270,9 +399,17 @@ export function OnboardingPage() {
                 })}
               </div>
 
-              {/* Profile Fields */}
+              {isDihadiMode && (
+                <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300/70 text-amber-950 text-xs leading-relaxed">
+                  <strong>Profile-Less Dihadi Fast-Track:</strong> No trade certificate, company
+                  history, or lengthy profile required. Enter just your name and verify your mobile
+                  number to start logging daily shifts with locked ₹650/day wage protection.
+                </div>
+              )}
+
+              {/* Profile Fields with Real-Time Smart Validation */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-1.5">
+                <div className={`space-y-1.5 ${isDihadiMode ? 'sm:col-span-2' : ''}`}>
                   <label
                     className={`block text-xs font-semibold ${
                       isWorkerLight ? 'text-zinc-700' : 'text-zinc-300'
@@ -285,35 +422,61 @@ export function OnboardingPage() {
                     required
                     maxLength={100}
                     value={displayName}
-                    onChange={(e) => setDisplayName(e.target.value)}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setDisplayName(val);
+                      const check = validateBoundedText(val, 'Full name', 2, 100);
+                      if (check.message) {
+                        hoverCtx?.setValidationReaction({
+                          fieldId: 'onboarding-name',
+                          state: check.agnesState,
+                          message: check.message,
+                        });
+                      } else {
+                        hoverCtx?.clearValidationReaction('onboarding-name');
+                      }
+                    }}
+                    onBlur={() => hoverCtx?.clearValidationReaction('onboarding-name')}
+                    placeholder={isDihadiMode ? 'e.g., Sunil Paswan' : 'e.g., Ramesh Kumar Yadav'}
                     className={`w-full rounded-xl px-3.5 py-2.5 text-sm ${
                       isWorkerLight
                         ? 'bb-glass-light-input text-[#141417]'
                         : 'bb-glass-dark-input text-white'
                     }`}
                   />
+                  {displayName.trim().length > 0 && nameValidation.message && (
+                    <p
+                      className={`text-[11px] ${
+                        nameValidation.valid ? 'text-emerald-600' : 'text-amber-600'
+                      }`}
+                    >
+                      {nameValidation.message}
+                    </p>
+                  )}
                 </div>
 
-                <div className="space-y-1.5">
-                  <label
-                    className={`block text-xs font-semibold ${
-                      isWorkerLight ? 'text-zinc-700' : 'text-zinc-300'
-                    }`}
-                  >
-                    City / Region
-                  </label>
-                  <input
-                    type="text"
-                    maxLength={80}
-                    value={city}
-                    onChange={(e) => setCity(e.target.value)}
-                    className={`w-full rounded-xl px-3.5 py-2.5 text-sm ${
-                      isWorkerLight
-                        ? 'bb-glass-light-input text-[#141417]'
-                        : 'bb-glass-dark-input text-white'
-                    }`}
-                  />
-                </div>
+                {!isDihadiMode && (
+                  <div className="space-y-1.5">
+                    <label
+                      className={`block text-xs font-semibold ${
+                        isWorkerLight ? 'text-zinc-700' : 'text-zinc-300'
+                      }`}
+                    >
+                      City / Region
+                    </label>
+                    <input
+                      type="text"
+                      maxLength={80}
+                      value={city}
+                      onChange={(e) => setCity(e.target.value)}
+                      className={`w-full rounded-xl px-3.5 py-2.5 text-sm ${
+                        isWorkerLight
+                          ? 'bb-glass-light-input text-[#141417]'
+                          : 'bb-glass-dark-input text-white'
+                      }`}
+                    />
+                  </div>
+                )}
 
                 {role !== 'worker' && (
                   <div className="space-y-1.5">
@@ -329,7 +492,26 @@ export function OnboardingPage() {
                       required
                       maxLength={120}
                       value={organization}
-                      onChange={(e) => setOrganization(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setOrganization(val);
+                        const check = validateBoundedText(
+                          val,
+                          role === 'builder' ? 'Company name' : 'Contracting firm',
+                          2,
+                          120,
+                        );
+                        if (check.message) {
+                          hoverCtx?.setValidationReaction({
+                            fieldId: 'onboarding-org',
+                            state: check.agnesState,
+                            message: check.message,
+                          });
+                        } else {
+                          hoverCtx?.clearValidationReaction('onboarding-org');
+                        }
+                      }}
+                      onBlur={() => hoverCtx?.clearValidationReaction('onboarding-org')}
                       placeholder={
                         role === 'builder'
                           ? 'e.g., Horizon Infra Pvt Ltd'
@@ -341,10 +523,19 @@ export function OnboardingPage() {
                           : 'bb-glass-dark-input text-white placeholder:text-zinc-500'
                       }`}
                     />
+                    {organization.trim().length > 0 && orgValidation?.message && (
+                      <p
+                        className={`text-[11px] ${
+                          orgValidation.valid ? 'text-emerald-400' : 'text-amber-400'
+                        }`}
+                      >
+                        {orgValidation.message}
+                      </p>
+                    )}
                   </div>
                 )}
 
-                {role !== 'builder' && (
+                {role !== 'builder' && !isDihadiMode && (
                   <div className="space-y-1.5">
                     <label
                       className={`block text-xs font-semibold ${
@@ -369,6 +560,78 @@ export function OnboardingPage() {
                   </div>
                 )}
 
+                {personaChoice === 'skilled_worker' && (
+                  <>
+                    <div className="space-y-1.5">
+                      <label className="block text-xs font-semibold text-zinc-700">
+                        Years of Field Experience
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        max={60}
+                        value={experienceYears}
+                        onChange={(e) => setExperienceYears(e.target.value)}
+                        placeholder="e.g., 5"
+                        className="w-full bb-glass-light-input rounded-xl px-3.5 py-2.5 text-sm font-mono tabular-nums text-[#141417]"
+                      />
+                    </div>
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <label className="block text-xs font-semibold text-zinc-700">
+                        Verified Trade Skills (comma-separated)
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={240}
+                        value={skillsInput}
+                        onChange={(e) => setSkillsInput(e.target.value)}
+                        placeholder="e.g., Rebar Tying, Stirrup Bending, Blueprint Reading, Welding"
+                        className="w-full bb-glass-light-input rounded-xl px-3.5 py-2.5 text-sm text-[#141417] placeholder:text-zinc-400"
+                      />
+                      <div className="flex flex-wrap gap-1.5 pt-0.5">
+                        {[
+                          'Rebar Tying',
+                          'Blueprint Reading',
+                          'Slab Shuttering',
+                          'Brick Masonry',
+                          'Electrical Conduit',
+                          'Safety Rigging',
+                        ].map((preset) => (
+                          <button
+                            key={preset}
+                            type="button"
+                            onClick={() => {
+                              const current = skillsInput
+                                .split(',')
+                                .map((s) => s.trim())
+                                .filter(Boolean);
+                              if (!current.some((s) => s.toLowerCase() === preset.toLowerCase())) {
+                                setSkillsInput([...current, preset].join(', '));
+                              }
+                            }}
+                            className="text-[11px] px-2 py-0.5 rounded-md bg-zinc-900/5 hover:bg-zinc-900/10 text-zinc-700 cursor-pointer transition-colors"
+                          >
+                            + {preset}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <label className="block text-xs font-semibold text-zinc-700">
+                        Work Profile Summary (Optional)
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={300}
+                        value={workProfileSummary}
+                        onChange={(e) => setWorkProfileSummary(e.target.value)}
+                        placeholder="e.g., High-rise RCC bar bending specialist across metro & commercial towers"
+                        className="w-full bb-glass-light-input rounded-xl px-3.5 py-2.5 text-sm text-[#141417] placeholder:text-zinc-400"
+                      />
+                    </div>
+                  </>
+                )}
+
                 {role === 'worker' && (
                   <div className="space-y-1.5 sm:col-span-2">
                     <label
@@ -376,7 +639,9 @@ export function OnboardingPage() {
                         isWorkerLight ? 'text-zinc-700' : 'text-zinc-300'
                       }`}
                     >
-                      Expected Daily Wage (INR ₹)
+                      {isDihadiMode
+                        ? 'Agreed Daily Dihadi Wage (INR ₹)'
+                        : 'Expected Daily Skilled Wage (INR ₹)'}
                     </label>
                     <input
                       type="number"
@@ -384,25 +649,81 @@ export function OnboardingPage() {
                       max={50000}
                       required
                       value={dailyWageInr}
-                      onChange={(e) => setDailyWageInr(e.target.value)}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        setDailyWageInr(val);
+                        const check = validateDailyWageInr(val);
+                        if (check.message) {
+                          hoverCtx?.setValidationReaction({
+                            fieldId: 'onboarding-wage',
+                            state: check.agnesState,
+                            message: check.message,
+                          });
+                        } else {
+                          hoverCtx?.clearValidationReaction('onboarding-wage');
+                        }
+                      }}
+                      onBlur={() => hoverCtx?.clearValidationReaction('onboarding-wage')}
                       className="w-full bb-glass-light-input rounded-xl px-3.5 py-2.5 text-sm font-mono tabular-nums text-[#141417]"
                     />
+                    {wageValidation?.message && (
+                      <p
+                        className={`text-[11px] ${
+                          wageValidation.severity === 'error'
+                            ? 'text-rose-700'
+                            : wageValidation.severity === 'warning'
+                              ? 'text-amber-700'
+                              : 'text-emerald-700'
+                        }`}
+                      >
+                        {wageValidation.message}
+                      </p>
+                    )}
                   </div>
                 )}
               </div>
 
               {/* Mandatory Twilio Verify Phone OTP Verification Card */}
-              <TwilioVerifyOtpCard
-                theme={isWorkerLight ? 'light' : 'glass'}
-                role={role}
-                required={requiresPhoneOtp}
-                phone={phone}
-                onPhoneChange={setPhone}
-                preVerifiedPhone={firebaseUser.phoneNumber}
-                verifiedState={verifiedPhone}
-                onVerifiedChange={setVerifiedPhone}
-                twilioVerifyConfigured={configStatus?.twilioVerifyConfigured}
-              />
+              <div className="space-y-1.5">
+                <TwilioVerifyOtpCard
+                  theme={isWorkerLight ? 'light' : 'glass'}
+                  role={role}
+                  required={requiresPhoneOtp}
+                  phone={phone}
+                  onPhoneChange={(nextPhone) => {
+                    setPhone(nextPhone);
+                    const check = validateIndianPhoneE164(nextPhone);
+                    hoverCtx?.setValidationReaction({
+                      fieldId: 'onboarding-phone',
+                      state: check.agnesState,
+                      message: check.message,
+                    });
+                  }}
+                  preVerifiedPhone={firebaseUser.phoneNumber}
+                  verifiedState={verifiedPhone}
+                  onVerifiedChange={setVerifiedPhone}
+                  twilioVerifyConfigured={configStatus?.twilioVerifyConfigured}
+                />
+                {phone.trim().length > 3 && !verifiedPhone && phoneValidation.message && (
+                  <p
+                    className={`text-[11px] px-1 ${
+                      phoneValidation.severity === 'error'
+                        ? isWorkerLight
+                          ? 'text-rose-700'
+                          : 'text-rose-400'
+                        : phoneValidation.severity === 'warning'
+                          ? isWorkerLight
+                            ? 'text-amber-700'
+                            : 'text-amber-300'
+                          : isWorkerLight
+                            ? 'text-emerald-700'
+                            : 'text-emerald-400'
+                    }`}
+                  >
+                    {phoneValidation.message}
+                  </p>
+                )}
+              </div>
 
               <MagneticButton
                 type="submit"
@@ -422,7 +743,12 @@ export function OnboardingPage() {
                   <span>Verify Phone OTP Above to Continue</span>
                 ) : (
                   <>
-                    <span>Continue to {role.charAt(0).toUpperCase() + role.slice(1)} Dashboard</span>
+                    <span>
+                      Continue to{' '}
+                      {isDihadiMode
+                        ? 'Profile-Less Dihadi Portal'
+                        : `${role.charAt(0).toUpperCase() + role.slice(1)} Dashboard`}
+                    </span>
                     <ArrowRight className="w-4 h-4" />
                   </>
                 )}
@@ -433,7 +759,15 @@ export function OnboardingPage() {
       </main>
 
       <AgnesFloatingCompanion
-        state={error ? 'warning' : verifiedPhone ? 'success' : 'idle'}
+        state={
+          error
+            ? 'error'
+            : verifiedPhone
+              ? 'success'
+              : wageValidation?.severity === 'warning' || phoneValidation.severity === 'warning'
+                ? 'warning'
+                : 'idle'
+        }
         theme={isWorkerLight ? 'light' : 'dark'}
         role="guest"
         activeSection="onboarding"

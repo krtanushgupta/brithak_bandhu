@@ -49,6 +49,10 @@ export function normalizePhoneE164(raw: string): string | null {
   return null;
 }
 
+export function buildLoginOtpSmsText(code: string): string {
+  return `Your Brithak Bandhu verification code is ${code}. Do not share this code with anyone.`;
+}
+
 /**
  * Sends an OTP strictly out-of-band via Twilio SMS REST API when credentials are configured.
  * Never logs the OTP code, auth tokens, or unmasked phone numbers.
@@ -65,8 +69,67 @@ export async function sendOtpViaSms(payload: OtpDeliveryPayload): Promise<OtpDel
 
   const bodyText =
     payload.purpose === 'login'
-      ? `Your Bhritak Bandhu sign-in OTP is ${payload.code}. It expires in ${payload.expiresMinutes} minutes. Do not share this code with anyone.`
-      : `Your Bhritak Bandhu site attendance confirmation OTP${payload.contextLabel ? ` for ${payload.contextLabel}` : ''} is ${payload.code}. Valid for ${payload.expiresMinutes} minutes. Only confirm if you worked this shift.`;
+      ? buildLoginOtpSmsText(payload.code)
+      : `Your Brithak Bandhu site attendance confirmation OTP${payload.contextLabel ? ` for ${payload.contextLabel}` : ''} is ${payload.code}. Valid for ${payload.expiresMinutes} minutes. Only confirm if you worked this shift.`;
+
+  return dispatchTwilioSms(payload.toPhoneE164, bodyText);
+}
+
+export interface CashConfirmationSmsPayload {
+  toPhoneE164: string;
+  amountInr: number;
+  builderName: string;
+  siteName: string;
+  portalUrl?: string;
+}
+
+export type CashSmsDeliveryAdapter = (
+  payload: CashConfirmationSmsPayload,
+) => Promise<OtpDeliveryResult>;
+
+export function buildCashConfirmationSmsText(payload: CashConfirmationSmsPayload): string {
+  const safeAmount = Math.round(payload.amountInr).toLocaleString('en-IN');
+  const safeBuilder = (payload.builderName || 'your Builder').trim().slice(0, 80);
+  const safeSite = (payload.siteName || 'your construction site').trim().slice(0, 100);
+  const baseMessage = `Brithak Bandhu: A cash payment of ₹${safeAmount} was recorded by ${safeBuilder} for your work at ${safeSite}. Please log in to your worker portal to confirm whether you received this payment. If you did not receive it, report a dispute.`;
+  const safeUrl =
+    payload.portalUrl && /^https?:\/\//i.test(payload.portalUrl.trim())
+      ? ` ${payload.portalUrl.trim()}`
+      : '';
+  return `${baseMessage}${safeUrl}`;
+}
+
+/**
+ * Sends the delayed Stage-2 cash payment confirmation SMS via Twilio Programmable SMS.
+ * NEVER includes confidential OTPs or authentication credentials.
+ */
+export async function sendCashConfirmationSms(
+  payload: CashConfirmationSmsPayload,
+): Promise<OtpDeliveryResult> {
+  const normalizedPhone = normalizePhoneE164(payload.toPhoneE164);
+  if (!normalizedPhone) {
+    return {
+      delivered: false,
+      channel: 'twilio_sms',
+      error: 'Invalid recipient phone number format for Twilio SMS delivery.',
+    };
+  }
+
+  return dispatchTwilioSms(normalizedPhone, buildCashConfirmationSmsText(payload));
+}
+
+async function dispatchTwilioSms(
+  toPhoneE164: string,
+  bodyText: string,
+): Promise<OtpDeliveryResult> {
+  if (!isSmsProviderConfigured()) {
+    return {
+      delivered: false,
+      channel: 'unconfigured',
+      error:
+        'Server-side SMS delivery provider is not configured. Configure TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_FROM_NUMBER.',
+    };
+  }
 
   const endpoint = `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(envConfig.twilioAccountSid)}/Messages.json`;
   const authHeader = Buffer.from(
@@ -74,7 +137,7 @@ export async function sendOtpViaSms(payload: OtpDeliveryPayload): Promise<OtpDel
   ).toString('base64');
 
   const formParams = new URLSearchParams({
-    To: payload.toPhoneE164,
+    To: toPhoneE164,
     From: envConfig.twilioFromNumber,
     Body: bodyText,
   });

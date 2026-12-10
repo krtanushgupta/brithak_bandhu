@@ -1,5 +1,14 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowRight, Loader2, Phone, RefreshCw, ShieldCheck, X } from 'lucide-react';
+import {
+  AlertCircle,
+  ArrowRight,
+  CheckCircle2,
+  Loader2,
+  Phone,
+  RefreshCw,
+  ShieldCheck,
+  X,
+} from 'lucide-react';
 import { useAuth } from '../hooks/useAuth';
 import { OtpDigitInput } from './ui/OtpDigitInput';
 
@@ -7,8 +16,6 @@ interface PhoneOtpModalProps {
   open: boolean;
   onClose: () => void;
 }
-
-const RECAPTCHA_CONTAINER_ID = 'bb-phone-recaptcha-container';
 
 export function PhoneOtpModal({ open, onClose }: PhoneOtpModalProps) {
   const {
@@ -25,6 +32,8 @@ export function PhoneOtpModal({ open, onClose }: PhoneOtpModalProps) {
   const [phoneInput, setPhoneInput] = useState('+91');
   const [otpInput, setOtpInput] = useState('');
   const [localError, setLocalError] = useState<string | null>(null);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [verifiedSuccess, setVerifiedSuccess] = useState(false);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -33,6 +42,8 @@ export function PhoneOtpModal({ open, onClose }: PhoneOtpModalProps) {
       if (e.key === 'Escape' && !busy) {
         resetPhoneLoginFlow();
         setLocalError(null);
+        setStatusNotice(null);
+        setVerifiedSuccess(false);
         setOtpInput('');
         onClose();
       }
@@ -49,6 +60,8 @@ export function PhoneOtpModal({ open, onClose }: PhoneOtpModalProps) {
     if (busy) return;
     resetPhoneLoginFlow();
     setLocalError(null);
+    setStatusNotice(null);
+    setVerifiedSuccess(false);
     setOtpInput('');
     onClose();
   };
@@ -57,13 +70,19 @@ export function PhoneOtpModal({ open, onClose }: PhoneOtpModalProps) {
     e.preventDefault();
     if (busy) return;
     setLocalError(null);
+    setStatusNotice(null);
+    setVerifiedSuccess(false);
     clearAuthError();
     setBusy(true);
     try {
-      await sendPhoneLoginOtp(phoneInput.trim(), RECAPTCHA_CONTAINER_ID);
+      const res = await sendPhoneLoginOtp(phoneInput.trim());
       setOtpInput('');
+      setStatusNotice(
+        res.message ||
+          `SMS verification code sent via Twilio to ${res.maskedPhone}. Enter the 6-digit code to sign in.`,
+      );
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Unable to send login OTP.');
+      setLocalError(err instanceof Error ? err.message : 'Unable to send SMS verification code.');
     } finally {
       setBusy(false);
     }
@@ -72,13 +91,17 @@ export function PhoneOtpModal({ open, onClose }: PhoneOtpModalProps) {
   const handleResendOtp = async () => {
     if (busy) return;
     setLocalError(null);
+    setStatusNotice(null);
     clearAuthError();
     setBusy(true);
     try {
-      await sendPhoneLoginOtp(phoneInput.trim(), RECAPTCHA_CONTAINER_ID);
+      const res = await sendPhoneLoginOtp(phoneInput.trim());
       setOtpInput('');
+      setStatusNotice(
+        `Fresh SMS verification code dispatched to ${res.maskedPhone}. Enter the 6-digit code below.`,
+      );
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Unable to resend login OTP.');
+      setLocalError(err instanceof Error ? err.message : 'Unable to resend SMS code.');
     } finally {
       setBusy(false);
     }
@@ -86,12 +109,15 @@ export function PhoneOtpModal({ open, onClose }: PhoneOtpModalProps) {
 
   const handleVerifyOtp = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
     setLocalError(null);
     clearAuthError();
     setBusy(true);
     try {
       await verifyPhoneLoginOtp(otpInput.trim());
       setOtpInput('');
+      setStatusNotice('Mobile number verified via SMS OTP. Opening your workspace...');
+      setVerifiedSuccess(true);
       onClose();
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : 'Invalid or expired OTP.');
@@ -103,6 +129,8 @@ export function PhoneOtpModal({ open, onClose }: PhoneOtpModalProps) {
   const handleChangeNumber = () => {
     resetPhoneLoginFlow();
     setLocalError(null);
+    setStatusNotice(null);
+    setVerifiedSuccess(false);
     setOtpInput('');
   };
 
@@ -119,28 +147,25 @@ export function PhoneOtpModal({ open, onClose }: PhoneOtpModalProps) {
       aria-labelledby="phone-otp-modal-title"
     >
       <div className="relative w-full max-w-md bg-[#FAF9F6] text-zinc-950 border border-zinc-900/15 rounded-2xl shadow-[0_24px_70px_rgba(7,7,11,0.45)] overflow-hidden">
-        <div
-          className="h-[3px] w-full bb-crimson-gradient"
-          aria-hidden="true"
-        />
+        <div className="h-[3px] w-full bb-crimson-gradient" aria-hidden="true" />
 
         <div className="p-6 sm:p-7 space-y-5">
           <div className="flex items-start justify-between gap-4">
             <div className="space-y-1">
               <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold tracking-[0.14em] uppercase text-red-700">
                 <ShieldCheck className="w-3.5 h-3.5" />
-                <span>Firebase Phone Auth</span>
+                <span>Twilio SMS OTP</span>
               </div>
               <h2
                 id="phone-otp-modal-title"
                 className="font-display text-xl sm:text-2xl font-extrabold tracking-tight text-zinc-950"
               >
-                {phoneOtpPending ? 'Enter 6-digit login OTP' : 'Sign in with Phone OTP'}
+                {phoneOtpPending ? 'Enter 6-digit SMS code' : 'Sign in with Phone OTP'}
               </h2>
               <p className="text-xs sm:text-[13px] text-zinc-600 leading-relaxed">
                 {phoneOtpPending
-                  ? `Enter the single-use verification code sent by SMS to ${phoneOtpMasked || 'your phone'}.`
-                  : 'Verify your mobile number via SMS before your Bhritak Bandhu session is created.'}
+                  ? `Enter the 6-digit verification code delivered via SMS to ${phoneOtpMasked || 'your phone'}.`
+                  : 'Enter your mobile number to receive a live 6-digit verification code via Twilio SMS.'}
               </p>
             </div>
             <button
@@ -153,12 +178,27 @@ export function PhoneOtpModal({ open, onClose }: PhoneOtpModalProps) {
             </button>
           </div>
 
+          {statusNotice && !activeError && (
+            <div
+              role="status"
+              className={`p-3.5 rounded-xl border text-xs sm:text-[13px] leading-relaxed flex items-start gap-2.5 ${
+                verifiedSuccess
+                  ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                  : 'bg-emerald-50/80 border-emerald-200 text-emerald-900'
+              }`}
+            >
+              <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0 mt-0.5" />
+              <span>{statusNotice}</span>
+            </div>
+          )}
+
           {activeError && (
             <div
               role="alert"
-              className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs sm:text-[13px] text-rose-900 leading-relaxed"
+              className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs sm:text-[13px] text-rose-900 leading-relaxed flex items-start gap-2.5"
             >
-              {activeError}
+              <AlertCircle className="w-4 h-4 text-rose-700 shrink-0 mt-0.5" />
+              <span>{activeError}</span>
             </div>
           )}
 
@@ -169,7 +209,7 @@ export function PhoneOtpModal({ open, onClose }: PhoneOtpModalProps) {
                   htmlFor="bb-login-phone"
                   className="block text-xs font-semibold text-zinc-700"
                 >
-                  Mobile Number (with country code)
+                  Mobile Number (E.164 with country code)
                 </label>
                 <div className="relative">
                   <Phone className="w-4 h-4 text-zinc-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
@@ -179,13 +219,16 @@ export function PhoneOtpModal({ open, onClose }: PhoneOtpModalProps) {
                     required
                     autoComplete="tel"
                     value={phoneInput}
-                    onChange={(e) => setPhoneInput(e.target.value)}
-                    placeholder="+91 9876543210"
+                    onChange={(e) => {
+                      setPhoneInput(e.target.value);
+                      if (localError) setLocalError(null);
+                    }}
+                    placeholder="+91 7563965747"
                     className="w-full pl-10 pr-3.5 py-3 bg-white border border-zinc-900/15 focus:border-red-700 rounded-xl text-sm font-mono text-zinc-950 focus:outline-none"
                   />
                 </div>
                 <p className="text-[11px] text-zinc-500">
-                  Protected by Firebase Phone Authentication and reCAPTCHA verification.
+                  Normalized in E.164 format and delivered via Twilio Programmable SMS.
                 </p>
               </div>
 
@@ -197,11 +240,11 @@ export function PhoneOtpModal({ open, onClose }: PhoneOtpModalProps) {
                 {busy ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Sending SMS OTP...</span>
+                    <span>Sending SMS Code...</span>
                   </>
                 ) : (
                   <>
-                    <span>Send Login OTP</span>
+                    <span>Send SMS OTP</span>
                     <ArrowRight className="w-4 h-4" />
                   </>
                 )}
@@ -211,7 +254,7 @@ export function PhoneOtpModal({ open, onClose }: PhoneOtpModalProps) {
             <form onSubmit={handleVerifyOtp} className="space-y-4">
               <div className="space-y-2.5">
                 <span className="block text-xs font-semibold text-zinc-700">
-                  6-Digit SMS Verification Code
+                  6-Digit Verification Code
                 </span>
                 <OtpDigitInput
                   value={otpInput}
@@ -234,10 +277,10 @@ export function PhoneOtpModal({ open, onClose }: PhoneOtpModalProps) {
                 {busy ? (
                   <>
                     <Loader2 className="w-4 h-4 animate-spin" />
-                    <span>Verifying OTP...</span>
+                    <span>Verifying SMS Code...</span>
                   </>
                 ) : (
-                  <span>Verify OTP &amp; Sign In</span>
+                  <span>Verify Code &amp; Sign In</span>
                 )}
               </button>
 
@@ -262,9 +305,6 @@ export function PhoneOtpModal({ open, onClose }: PhoneOtpModalProps) {
               </div>
             </form>
           )}
-
-          {/* Dedicated invisible reCAPTCHA mount node for Firebase Phone Auth */}
-          <div id={RECAPTCHA_CONTAINER_ID} />
 
           <div className="pt-4 border-t border-zinc-900/10 flex items-center justify-between gap-3 text-xs text-zinc-600">
             <span>Prefer Google account sign-in?</span>

@@ -1,20 +1,30 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   Camera,
   Eye,
+  History,
   Loader2,
+  MessageSquarePlus,
   Shield,
   ShieldAlert,
+  Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import {
-  askAgnesApi,
   runAgnesModerationApi,
   runAgnesVisionApi,
+  streamAgnesApi,
 } from '../services/apiClient';
-import { saveAgnesCaseAndAudit } from '../services/firestoreService';
+import {
+  appendAgnesConversationMessage,
+  archiveAgnesConversation,
+  createAgnesConversation,
+  listAgnesConversationMessages,
+  listAgnesConversations,
+  saveAgnesCaseAndAudit,
+} from '../services/firestoreService';
 import { StatusText } from './StatusText';
 import {
   AGNES_EASE,
@@ -28,6 +38,7 @@ import {
 } from './agnes';
 import type {
   AccountRole,
+  AgnesConversationRecord,
   AgnesModerationResult,
   AgnesVisionResult,
 } from '../types';
@@ -46,6 +57,34 @@ interface AgnesDrawerProps {
 
 type AgnesTab = 'assist' | 'moderate' | 'vision';
 
+function buildConversationTitle(message: string): string {
+  const singleLine = message.replace(/\s+/g, ' ').trim();
+  if (!singleLine) return 'New Agnes Conversation';
+  if (singleLine.length <= 58) return singleLine;
+  return `${singleLine.slice(0, 55).trimEnd()}...`;
+}
+
+function formatConversationDate(conv: AgnesConversationRecord): string {
+  const ts = conv.updatedAt || conv.createdAt;
+  if (!ts) return 'Just now';
+  const date = ts.toDate();
+  const now = new Date();
+  const isSameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (isSameDay) {
+    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+  return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
+
+function isAbortError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: string; message?: string };
+  return e.name === 'AbortError' || Boolean(e.message && /aborted/i.test(e.message));
+}
+
 export function AgnesDrawer({
   open,
   onClose,
@@ -63,13 +102,26 @@ export function AgnesDrawer({
   const [inputFocused, setInputFocused] = useState(false);
   const [justOpened, setJustOpened] = useState(false);
   const [transientMood, setTransientMood] = useState<AgnesState | null>(null);
+
+  // Persistent conversation history state
+  const [conversations, setConversations] = useState<AgnesConversationRecord[]>([]);
+  const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [showHistoryPanel, setShowHistoryPanel] = useState(false);
+  const [loadingConversations, setLoadingConversations] = useState(false);
+  const [loadingMessages, setLoadingMessages] = useState(false);
+  const [archivingId, setArchivingId] = useState<string | null>(null);
+  const [persistenceNotice, setPersistenceNotice] = useState<string | null>(null);
+
   const [messages, setMessages] = useState<AgnesChatMessage[]>([
     {
+      id: 'greeting',
       sender: 'agnes',
       text: getRoleGreeting(role, userName),
     },
   ]);
   const [sending, setSending] = useState(false);
+  const [activeToolNote, setActiveToolNote] = useState<string | null>(null);
+  const [lastFailedPrompt, setLastFailedPrompt] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // Moderation state
@@ -88,9 +140,46 @@ export function AgnesDrawer({
   const [visionLoading, setVisionLoading] = useState(false);
   const [visionResult, setVisionResult] = useState<AgnesVisionResult | null>(null);
 
-  // Play brief welcoming gesture whenever the assistant panel opens + Escape close
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const moodTimerRef = useRef<number | null>(null);
+  const activeCountRef = useRef<number>(0);
+  const initializedUidRef = useRef<string | null>(null);
+
+  const flashMood = useCallback((mood: AgnesState, durationMs = 2600) => {
+    if (moodTimerRef.current) {
+      window.clearTimeout(moodTimerRef.current);
+    }
+    setTransientMood(mood);
+    moodTimerRef.current = window.setTimeout(() => {
+      setTransientMood((curr) => (curr === mood ? null : curr));
+      moodTimerRef.current = null;
+    }, durationMs);
+  }, []);
+
+  const abortActiveStream = useCallback(() => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+  }, []);
+
+  // Cleanup timers and active streams on unmount or close
   useEffect(() => {
-    if (!open) return;
+    return () => {
+      abortActiveStream();
+      if (moodTimerRef.current) {
+        window.clearTimeout(moodTimerRef.current);
+      }
+    };
+  }, [abortActiveStream]);
+
+  useEffect(() => {
+    if (!open) {
+      abortActiveStream();
+      setSending(false);
+      setActiveToolNote(null);
+      return;
+    }
     setJustOpened(true);
     const timer = window.setTimeout(() => setJustOpened(false), 1700);
     const onKeyDown = (e: KeyboardEvent) => {
@@ -101,18 +190,157 @@ export function AgnesDrawer({
       window.clearTimeout(timer);
       window.removeEventListener('keydown', onKeyDown);
     };
-  }, [open, onClose]);
+  }, [open, onClose, abortActiveStream]);
 
-  // Reset greeting if role changes (e.g., admin preview switcher)
+  const loadConversationThread = useCallback(
+    async (conv: AgnesConversationRecord) => {
+      abortActiveStream();
+      setSending(false);
+      setActiveToolNote(null);
+      setLastFailedPrompt(null);
+      setError(null);
+      setActiveConversationId(conv.id);
+      setLoadingMessages(true);
+      try {
+        const stored = await listAgnesConversationMessages(conv.id, uid);
+        activeCountRef.current = Math.max(conv.messageCount || 0, stored.length);
+        if (stored.length === 0) {
+          setMessages([
+            {
+              id: 'greeting',
+              sender: 'agnes',
+              text: getRoleGreeting(role, userName),
+            },
+          ]);
+        } else {
+          setMessages(
+            stored.map((m) => ({
+              id: m.id,
+              sender: m.sender,
+              text: m.text,
+              createdAt: m.createdAt ? m.createdAt.toDate().toISOString() : null,
+              model: m.model || undefined,
+              toolsUsed: m.toolsUsed && m.toolsUsed.length > 0 ? m.toolsUsed : undefined,
+            })),
+          );
+        }
+        setPersistenceNotice(null);
+      } catch {
+        setPersistenceNotice('Could not load saved messages for this conversation.');
+      } finally {
+        setLoadingMessages(false);
+      }
+    },
+    [abortActiveStream, role, uid, userName],
+  );
+
+  // Load saved conversations from Firestore when opened for a user
   useEffect(() => {
-    setMessages([{ sender: 'agnes', text: getRoleGreeting(role, userName) }]);
-  }, [role, userName]);
+    if (!open || !uid) return;
+    if (initializedUidRef.current === uid) return;
+    initializedUidRef.current = uid;
 
-  const flashMood = (mood: AgnesState, durationMs = 2600) => {
-    setTransientMood(mood);
-    window.setTimeout(() => {
-      setTransientMood((curr) => (curr === mood ? null : curr));
-    }, durationMs);
+    let cancelled = false;
+    setLoadingConversations(true);
+    setPersistenceNotice(null);
+
+    void (async () => {
+      try {
+        const list = await listAgnesConversations(uid);
+        if (cancelled) return;
+        setConversations(list);
+        if (list.length > 0) {
+          await loadConversationThread(list[0]);
+        } else {
+          setActiveConversationId(null);
+          activeCountRef.current = 0;
+          setMessages([
+            {
+              id: 'greeting',
+              sender: 'agnes',
+              text: getRoleGreeting(role, userName),
+            },
+          ]);
+        }
+      } catch {
+        if (!cancelled) {
+          setPersistenceNotice(
+            'Conversation history could not be synced from cloud storage right now.',
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setLoadingConversations(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [open, uid, role, userName, loadConversationThread]);
+
+  // Reset greeting on role switch only if in a fresh unsaved conversation
+  useEffect(() => {
+    if (!activeConversationId && messages.length <= 1) {
+      setMessages([
+        {
+          id: 'greeting',
+          sender: 'agnes',
+          text: getRoleGreeting(role, userName),
+        },
+      ]);
+    }
+  }, [role, userName, activeConversationId, messages.length]);
+
+  const handleStartNewChat = () => {
+    abortActiveStream();
+    setSending(false);
+    setActiveToolNote(null);
+    setLastFailedPrompt(null);
+    setError(null);
+    setActiveConversationId(null);
+    activeCountRef.current = 0;
+    setShowHistoryPanel(false);
+    setMessages([
+      {
+        id: 'greeting',
+        sender: 'agnes',
+        text: getRoleGreeting(role, userName),
+      },
+    ]);
+    flashMood('greeting', 1800);
+  };
+
+  const handleSelectConversation = async (conv: AgnesConversationRecord) => {
+    setShowHistoryPanel(false);
+    if (conv.id === activeConversationId) return;
+    await loadConversationThread(conv);
+  };
+
+  const handleArchiveConversation = async (
+    e: React.MouseEvent,
+    conv: AgnesConversationRecord,
+  ) => {
+    e.stopPropagation();
+    if (archivingId) return;
+    setArchivingId(conv.id);
+    try {
+      await archiveAgnesConversation(conv.id);
+      const remaining = conversations.filter((c) => c.id !== conv.id);
+      setConversations(remaining);
+      if (activeConversationId === conv.id) {
+        if (remaining.length > 0) {
+          await loadConversationThread(remaining[0]);
+        } else {
+          handleStartNewChat();
+        }
+      }
+    } catch {
+      setPersistenceNotice('Could not archive that conversation. Please try again.');
+    } finally {
+      setArchivingId(null);
+    }
   };
 
   // Derive Agnes's live animated expression strictly from real states
@@ -129,33 +357,239 @@ export function AgnesDrawer({
 
   const stateMeta = AGNES_STATE_META[activeMascotState];
 
-  const sendMessageText = async (rawText: string) => {
+  const sendMessageText = async (rawText: string, options?: { isRetry?: boolean }) => {
     const text = rawText.trim();
     if (!text || sending) return;
+
+    const isRetry = Boolean(options?.isRetry);
+    const nowIso = new Date().toISOString();
     setInput('');
     setError(null);
-    const nextHistory = [...messages, { sender: 'user' as const, text }];
-    setMessages(nextHistory);
+    setLastFailedPrompt(null);
+    setActiveToolNote(null);
+
+    // Build clean history for Gemini context (exclude synthetic greeting & error bubbles)
+    const priorRealHistory = messages
+      .filter((m) => m.id !== 'greeting' && !m.isError && m.text.trim().length > 0)
+      .map((m) => ({ sender: m.sender, text: m.text }));
+
+    const streamingMsgId = `stream_${Date.now()}`;
+    const userMsgId = `usr_${Date.now()}`;
+
+    setMessages((prev) => {
+      const cleaned = prev.filter((m) => !m.isError);
+      const withUser = isRetry
+        ? cleaned
+        : [...cleaned, { id: userMsgId, sender: 'user' as const, text, createdAt: nowIso }];
+      return [
+        ...withUser,
+        {
+          id: streamingMsgId,
+          sender: 'agnes' as const,
+          text: '',
+          createdAt: nowIso,
+          streaming: true,
+        },
+      ];
+    });
+
     setSending(true);
-    try {
-      const res = await askAgnesApi({
-        role,
-        userName,
-        message: text,
-        history: nextHistory,
-        contextSummary,
-      });
-      setMessages((prev) => [...prev, { sender: 'agnes', text: res.reply }]);
-      flashMood('success', 2200);
-    } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Agnes AI service is currently unavailable. Please try again shortly.',
-      );
-    } finally {
-      setSending(false);
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    // Step 1: Ensure conversation exists & persist user message to Firestore (non-blocking fallback)
+    let conversationId = activeConversationId;
+    let convTitle = buildConversationTitle(text);
+
+    if (uid) {
+      try {
+        if (!conversationId) {
+          const created = await createAgnesConversation({
+            ownerUid: uid,
+            role,
+            title: convTitle,
+          });
+          conversationId = created.id;
+          activeCountRef.current = 0;
+          setActiveConversationId(created.id);
+          setConversations((prev) => [created, ...prev]);
+        }
+
+        if (!isRetry && conversationId) {
+          const nextCount = activeCountRef.current + 1;
+          await appendAgnesConversationMessage({
+            conversationId,
+            ownerUid: uid,
+            sender: 'user',
+            text,
+            nextMessageCount: nextCount,
+            nextTitle: nextCount === 1 ? convTitle : undefined,
+          });
+          activeCountRef.current = nextCount;
+          setConversations((prev) => {
+            const updated = prev.map((c) =>
+              c.id === conversationId
+                ? {
+                    ...c,
+                    title: nextCount === 1 ? convTitle : c.title,
+                    lastMessagePreview: text.slice(0, 240),
+                    messageCount: nextCount,
+                  }
+                : c,
+            );
+            const target = updated.find((c) => c.id === conversationId);
+            return target ? [target, ...updated.filter((c) => c.id !== conversationId)] : updated;
+          });
+        }
+        setPersistenceNotice(null);
+      } catch {
+        setPersistenceNotice(
+          'Live AI conversation is active, but cloud history could not be saved for this turn.',
+        );
+      }
     }
+
+    // Step 2: Stream real Gemini response with full multi-turn history & authorized context
+    let accumulatedText = '';
+    const observedTools: string[] = [];
+
+    try {
+      const done = await streamAgnesApi(
+        {
+          role,
+          userName,
+          message: text,
+          history: isRetry ? priorRealHistory.slice(0, -1) : priorRealHistory,
+          contextSummary,
+        },
+        {
+          onTool: (tool) => {
+            if (tool.toolName && !observedTools.includes(tool.toolName)) {
+              observedTools.push(tool.toolName);
+            }
+            setActiveToolNote(
+              tool.summary || 'Agnes is checking your authorized workspace records...',
+            );
+          },
+          onDelta: (delta) => {
+            accumulatedText += delta;
+            setActiveToolNote(null);
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === streamingMsgId ? { ...m, text: accumulatedText, streaming: true } : m,
+              ),
+            );
+          },
+        },
+        controller.signal,
+      );
+
+      const finalReply = (done?.reply || accumulatedText).trim();
+      const finalTools =
+        done?.toolsUsed && done.toolsUsed.length > 0 ? done.toolsUsed : observedTools;
+      const finalModel = done?.model || undefined;
+      const finalTimestamp = done?.timestamp || new Date().toISOString();
+
+      if (!finalReply) {
+        throw new Error('Agnes returned an empty response. Please try again.');
+      }
+
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === streamingMsgId
+            ? {
+                ...m,
+                text: finalReply,
+                createdAt: finalTimestamp,
+                model: finalModel,
+                toolsUsed: finalTools.length > 0 ? finalTools : undefined,
+                streaming: false,
+              }
+            : m,
+        ),
+      );
+
+      // Step 3: Persist Agnes's final response to Firestore
+      if (uid && conversationId) {
+        try {
+          const nextCount = activeCountRef.current + 1;
+          await appendAgnesConversationMessage({
+            conversationId,
+            ownerUid: uid,
+            sender: 'agnes',
+            text: finalReply,
+            model: finalModel,
+            provider: 'agnes',
+            toolsUsed: finalTools,
+            nextMessageCount: nextCount,
+          });
+          activeCountRef.current = nextCount;
+          setConversations((prev) => {
+            const updated = prev.map((c) =>
+              c.id === conversationId
+                ? {
+                    ...c,
+                    lastMessagePreview: finalReply.replace(/\s+/g, ' ').slice(0, 240),
+                    messageCount: nextCount,
+                  }
+                : c,
+            );
+            const target = updated.find((c) => c.id === conversationId);
+            return target ? [target, ...updated.filter((c) => c.id !== conversationId)] : updated;
+          });
+        } catch {
+          setPersistenceNotice(
+            'Reply delivered, but cloud history could not be updated for this turn.',
+          );
+        }
+      }
+
+      // Expressive Agnes mascot reaction based on reply context
+      const mentionsRiskOrWarning =
+        /\b(discrepanc|unpaid|flagged|overdue|mismatch|escalat|human review)\b/i.test(finalReply);
+      flashMood(mentionsRiskOrWarning ? 'warning' : 'success', 2600);
+    } catch (err) {
+      if (isAbortError(err)) {
+        // User clicked Stop or switched threads: keep partial text cleanly if any arrived
+        setMessages((prev) =>
+          prev
+            .map((m) =>
+              m.id === streamingMsgId
+                ? accumulatedText.trim()
+                  ? { ...m, text: `${accumulatedText.trim()} (stopped)`, streaming: false }
+                  : null
+                : m,
+            )
+            .filter((m): m is AgnesChatMessage => Boolean(m)),
+        );
+      } else {
+        const messageText =
+          err instanceof Error
+            ? err.message
+            : 'Agnes AI service is currently unavailable. Please try again shortly.';
+        setError(messageText);
+        setLastFailedPrompt(text);
+        setMessages((prev) =>
+          prev.filter((m) => !(m.id === streamingMsgId && !m.text.trim())),
+        );
+        flashMood('error', 3000);
+      }
+    } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      setSending(false);
+      setActiveToolNote(null);
+    }
+  };
+
+  const handleStopStreaming = () => {
+    abortActiveStream();
+  };
+
+  const handleRetryLast = () => {
+    if (!lastFailedPrompt || sending) return;
+    void sendMessageText(lastFailedPrompt, { isRetry: true });
   };
 
   const handleSendChat = async (e: React.FormEvent) => {
@@ -189,6 +623,7 @@ export function AgnesDrawer({
       flashMood(result.riskLevel === 'Low' ? 'success' : 'warning', 3200);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Moderation scan failed.');
+      flashMood('error', 3000);
     } finally {
       setModLoading(false);
     }
@@ -248,12 +683,14 @@ export function AgnesDrawer({
       flashMood(result.discrepancyFlags.length > 0 ? 'warning' : 'success', 3200);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Agnes Vision inspection failed.');
+      flashMood('error', 3000);
     } finally {
       setVisionLoading(false);
     }
   };
 
   const quickPrompts = getRoleSuggestedActions(role);
+  const activeConversation = conversations.find((c) => c.id === activeConversationId) || null;
 
   return (
     <AnimatePresence>
@@ -346,35 +783,212 @@ export function AgnesDrawer({
 
             {/* Mode Tabs */}
             <div
-              className={`px-6 py-3 border-b flex items-center gap-2 ${
+              className={`px-6 py-3 border-b flex items-center justify-between gap-2 ${
                 isLight ? 'border-zinc-900/10 bg-[#FAF9F6]' : 'border-white/10 bg-[#0B0C12]'
               }`}
             >
-              {(
-                [
-                  { id: 'assist' as const, label: 'Assistant' },
-                  { id: 'moderate' as const, label: 'Moderation Audit' },
-                  { id: 'vision' as const, label: 'Agnes Vision' },
-                ] as const
-              ).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setTab(item.id)}
-                  className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                    tab === item.id
-                      ? isLight
-                        ? 'bg-red-700 text-white'
-                        : 'bg-red-600 text-white'
-                      : isLight
-                        ? 'bg-white text-zinc-600 hover:text-zinc-950 border border-zinc-900/10'
-                        : 'bg-white/[0.05] text-zinc-300 hover:text-white hover:bg-white/[0.09]'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
+              <div className="flex items-center gap-2 overflow-x-auto">
+                {(
+                  [
+                    { id: 'assist' as const, label: 'Assistant' },
+                    { id: 'moderate' as const, label: 'Moderation Audit' },
+                    { id: 'vision' as const, label: 'Agnes Vision' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setTab(item.id)}
+                    className={`px-3.5 py-2 text-xs font-semibold rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
+                      tab === item.id
+                        ? isLight
+                          ? 'bg-red-700 text-white'
+                          : 'bg-red-600 text-white'
+                        : isLight
+                          ? 'bg-white text-zinc-600 hover:text-zinc-950 border border-zinc-900/10'
+                          : 'bg-white/[0.05] text-zinc-300 hover:text-white hover:bg-white/[0.09]'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+
+              {tab === 'assist' && (
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setShowHistoryPanel((v) => !v)}
+                    aria-label="Toggle Agnes conversation history"
+                    aria-expanded={showHistoryPanel}
+                    className={`px-2.5 py-2 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                      showHistoryPanel
+                        ? isLight
+                          ? 'bg-zinc-900 text-white'
+                          : 'bg-white/15 text-white'
+                        : isLight
+                          ? 'bg-white text-zinc-700 hover:text-zinc-950 border border-zinc-900/12'
+                          : 'bg-white/[0.05] text-zinc-300 hover:text-white hover:bg-white/10'
+                    }`}
+                  >
+                    <History className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">
+                      History{conversations.length > 0 ? ` (${conversations.length})` : ''}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleStartNewChat}
+                    aria-label="Start new Agnes conversation"
+                    className={`px-2.5 py-2 rounded-lg text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                      isLight
+                        ? 'bg-white text-zinc-700 hover:text-zinc-950 border border-zinc-900/12'
+                        : 'bg-white/[0.05] text-zinc-300 hover:text-white hover:bg-white/10'
+                    }`}
+                  >
+                    <MessageSquarePlus className="w-3.5 h-3.5" />
+                    <span className="hidden sm:inline">New</span>
+                  </button>
+                </div>
+              )}
             </div>
+
+            {/* Active Thread Bar + Collapsible Persistent History Panel */}
+            {tab === 'assist' && showHistoryPanel && (
+              <div
+                className={`px-6 py-3 border-b max-h-60 overflow-y-auto space-y-2 ${
+                  isLight
+                    ? 'border-zinc-900/10 bg-[#F4F2EC]'
+                    : 'border-white/10 bg-[#090A10]'
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <span
+                    className={`text-[11px] font-semibold uppercase tracking-wider ${
+                      isLight ? 'text-zinc-600' : 'text-zinc-400'
+                    }`}
+                  >
+                    Saved Conversations
+                  </span>
+                  {loadingConversations && (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-red-500" />
+                  )}
+                </div>
+
+                {conversations.length === 0 && !loadingConversations ? (
+                  <p
+                    className={`text-xs py-2 ${
+                      isLight ? 'text-zinc-600' : 'text-zinc-400'
+                    }`}
+                  >
+                    No saved conversations yet. Send a message to start your persistent thread.
+                  </p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {conversations.map((conv) => {
+                      const isActive = conv.id === activeConversationId;
+                      return (
+                        <div
+                          key={conv.id}
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => void handleSelectConversation(conv)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              void handleSelectConversation(conv);
+                            }
+                          }}
+                          className={`group flex items-start justify-between gap-3 rounded-lg px-3 py-2 text-left transition-colors cursor-pointer border ${
+                            isActive
+                              ? isLight
+                                ? 'bg-white border-red-600/50 text-zinc-950'
+                                : 'bg-red-600/15 border-red-500/50 text-white'
+                              : isLight
+                                ? 'bg-white/70 border-zinc-900/8 hover:bg-white text-zinc-800'
+                                : 'bg-white/[0.03] border-white/[0.06] hover:bg-white/[0.07] text-zinc-200'
+                          }`}
+                        >
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-semibold truncate">{conv.title}</span>
+                              <span
+                                className={`text-[10px] shrink-0 ${
+                                  isLight ? 'text-zinc-500' : 'text-zinc-400'
+                                }`}
+                              >
+                                {formatConversationDate(conv)}
+                              </span>
+                            </div>
+                            {conv.lastMessagePreview && (
+                              <p
+                                className={`text-[11px] truncate mt-0.5 ${
+                                  isLight ? 'text-zinc-600' : 'text-zinc-400'
+                                }`}
+                              >
+                                {conv.lastMessagePreview}
+                              </p>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            disabled={archivingId === conv.id}
+                            onClick={(e) => void handleArchiveConversation(e, conv)}
+                            aria-label={`Archive conversation ${conv.title}`}
+                            className={`p-1.5 rounded-md opacity-70 hover:opacity-100 transition-opacity cursor-pointer shrink-0 ${
+                              isLight
+                                ? 'text-zinc-500 hover:text-rose-700 hover:bg-rose-50'
+                                : 'text-zinc-400 hover:text-rose-300 hover:bg-rose-950/40'
+                            }`}
+                          >
+                            {archivingId === conv.id ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Trash2 className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {tab === 'assist' && activeConversation && !showHistoryPanel && (
+              <div
+                className={`px-6 py-2 border-b flex items-center justify-between gap-2 text-[11px] ${
+                  isLight
+                    ? 'border-zinc-900/8 bg-white text-zinc-600'
+                    : 'border-white/[0.07] bg-[#090A10] text-zinc-400'
+                }`}
+              >
+                <span className="truncate font-medium">{activeConversation.title}</span>
+                <span className="shrink-0">
+                  {activeConversation.messageCount}{' '}
+                  {activeConversation.messageCount === 1 ? 'message' : 'messages'} saved
+                </span>
+              </div>
+            )}
+
+            {persistenceNotice && (
+              <div
+                className={`mx-6 mt-3 px-3 py-2 rounded-lg border text-[11px] flex items-center justify-between gap-2 ${
+                  isLight
+                    ? 'bg-amber-50 border-amber-200 text-amber-900'
+                    : 'bg-amber-950/40 border-amber-500/30 text-amber-200'
+                }`}
+              >
+                <span>{persistenceNotice}</span>
+                <button
+                  type="button"
+                  onClick={() => setPersistenceNotice(null)}
+                  className="underline shrink-0 cursor-pointer"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
 
             {error && (
               <div
@@ -415,6 +1029,11 @@ export function AgnesDrawer({
                 onInputBlur={() => setInputFocused(false)}
                 onSubmit={handleSendChat}
                 onSelectSuggestion={(prompt) => void sendMessageText(prompt)}
+                onStopStreaming={handleStopStreaming}
+                onRetryLast={handleRetryLast}
+                canRetry={Boolean(lastFailedPrompt)}
+                activeToolNote={activeToolNote}
+                loadingHistory={loadingMessages}
                 suggestions={quickPrompts}
                 sending={sending}
                 theme={theme}

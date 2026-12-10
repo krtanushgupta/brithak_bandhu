@@ -3,6 +3,7 @@ import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { ArrowRight, CheckCircle2, Info, X } from 'lucide-react';
 import { AgnesMascot } from './CharacterRenderer';
 import { AGNES_EASE } from './AnimationController';
+import { useAgnesHoverContext } from './AgnesHoverContext';
 import type { AgnesState, AgnesTheme } from './types';
 import type { AccountRole } from '../../types';
 
@@ -177,6 +178,36 @@ function getContextualTip(role: AccountRole | 'guest', activeSection: string): C
         'Open Agnes Chat to summarize your authorized dispute context without revealing third-party PII.',
       ],
     },
+    'builder:feedback': {
+      id: 'builder:feedback',
+      heading: 'Site Sentiment & Feedback Intelligence',
+      summary:
+        'Review persisted site ratings across wage fairness, safety, OTP check-ins, and Agnes helpfulness.',
+      bullets: [
+        'Agnes updates her mascot mood automatically based on real Firestore rating averages.',
+        'Low scores (< 3.0) surface attention alerts for human follow-up.',
+      ],
+    },
+    'contractor:feedback': {
+      id: 'contractor:feedback',
+      heading: 'Crew & Site Feedback Pulse',
+      summary:
+        'Log operational feedback and monitor how site coordination, OTP speed, and wage fairness are rated.',
+      bullets: [
+        'Every rating persists directly in Firestore under owner-scoped rules.',
+        'Agnes reflects live rating health through her expression and mood indicator.',
+      ],
+    },
+    'worker:feedback': {
+      id: 'worker:feedback',
+      heading: 'Share Your Honest Site Feedback',
+      summary:
+        'Rate wage fairness, site safety, shift OTP ease, and Agnes guidance — every submission is saved safely.',
+      bullets: [
+        'Choose 1 to 5 stars and add a short note in plain language.',
+        'Agnes reacts to site sentiment so low ratings are flagged for attention.',
+      ],
+    },
   };
 
   return (
@@ -244,12 +275,16 @@ export function AgnesFloatingCompanion({
 }: AgnesFloatingCompanionProps) {
   const prefersReduced = useReducedMotion();
   const popoverId = useId();
+  const hoverCtx = useAgnesHoverContext();
   const [popoverOpen, setPopoverOpen] = useState(false);
   const [initialGreeting, setInitialGreeting] = useState(true);
   const [dismissedTips, setDismissedTips] = useState<Set<string>>(() => loadDismissedTipIds());
 
   const tip = useMemo(() => getContextualTip(role, activeSection), [role, activeSection]);
   const isTipDismissed = dismissedTips.has(tip.id);
+
+  const liveHover = hoverCtx?.hoverExplanation ?? null;
+  const liveValidation = hoverCtx?.validationReaction ?? null;
 
   useEffect(() => {
     const timer = window.setTimeout(() => setInitialGreeting(false), 3200);
@@ -273,24 +308,45 @@ export function AgnesFloatingCompanion({
     setPopoverOpen(false);
   };
 
-  const displayState: AgnesState =
-    state === 'idle' && (initialGreeting || popoverOpen) ? 'greeting' : state;
+  // Priority: live smart validation reaction > live contextual hover > explicit system state > greeting
+  const effectiveState: AgnesState =
+    liveValidation && liveValidation.state !== 'idle'
+      ? liveValidation.state
+      : liveHover?.state
+        ? liveHover.state
+        : state;
 
-  const activeToastMessage = alertText || (initialGreeting && !isTipDismissed ? greetingText : null);
-  const showMiniToast = Boolean(activeToastMessage && !popoverOpen && !isTipDismissed);
+  const displayState: AgnesState =
+    effectiveState === 'idle' && (initialGreeting || popoverOpen) ? 'greeting' : effectiveState;
+
+  const activeToastMessage =
+    alertText || (initialGreeting && !isTipDismissed ? greetingText : null);
+  const showLiveContextCard = Boolean(!popoverOpen && (liveHover || liveValidation));
+  const showMiniToast = Boolean(
+    !showLiveContextCard && activeToastMessage && !popoverOpen && !isTipDismissed,
+  );
 
   const isLight = theme === 'light';
 
-  const statusLine =
-    state === 'warning'
-      ? 'Review advised'
-      : state === 'error'
-        ? 'Needs attention'
-        : state === 'success'
-          ? 'Verified'
-          : popoverOpen
-            ? 'Guide open'
-            : 'Site Guide';
+  const statusLine = liveHover
+    ? 'Explaining'
+    : liveValidation
+      ? liveValidation.state === 'error'
+        ? 'Fix input'
+        : liveValidation.state === 'warning'
+          ? 'Check value'
+          : liveValidation.state === 'success'
+            ? 'Looks good'
+            : 'Guiding input'
+      : state === 'warning'
+        ? 'Review advised'
+        : state === 'error'
+          ? 'Needs attention'
+          : state === 'success'
+            ? 'Verified'
+            : popoverOpen
+              ? 'Guide open'
+              : 'Site Guide';
 
   const resolvedDrawerLabel =
     drawerActionLabel ||
@@ -434,6 +490,77 @@ export function AgnesFloatingCompanion({
                 </button>
               )}
             </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Live System-Wide Hover Explanation or Real-Time Validation Reaction Card */}
+      <AnimatePresence mode="wait">
+        {showLiveContextCard && (
+          <motion.div
+            key={liveHover ? `hover-${liveHover.id}` : `val-${liveValidation?.fieldId}`}
+            aria-live="polite"
+            initial={prefersReduced ? { opacity: 1 } : { opacity: 0, y: 8, scale: 0.97 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 6 }}
+            transition={{ duration: prefersReduced ? 0.08 : 0.18, ease: AGNES_EASE }}
+            className={`pointer-events-auto max-w-[300px] rounded-xl px-3.5 py-2.5 text-xs leading-relaxed shadow-xl border ${
+              isLight
+                ? 'bg-white border-zinc-900/15 text-zinc-900'
+                : 'bb-glass-dark-elevated border-white/15 text-zinc-100'
+            }`}
+          >
+            {liveHover ? (
+              <div className="space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className={`font-semibold text-[10px] font-mono uppercase tracking-wider ${
+                      isLight ? 'text-red-700' : 'text-red-400'
+                    }`}
+                  >
+                    Agnes · Hover Guide
+                  </span>
+                  <span
+                    className={`text-[10px] font-mono ${
+                      isLight ? 'text-zinc-500' : 'text-zinc-400'
+                    }`}
+                  >
+                    {role === 'guest' ? 'guest' : `${role} · ${activeSection}`}
+                  </span>
+                </div>
+                <div className={`font-semibold ${isLight ? 'text-zinc-950' : 'text-white'}`}>
+                  {liveHover.title}
+                </div>
+                <p className={isLight ? 'text-zinc-600' : 'text-zinc-300'}>{liveHover.detail}</p>
+              </div>
+            ) : liveValidation ? (
+              <div className="space-y-1">
+                <span
+                  className={`font-semibold block text-[10px] font-mono uppercase tracking-wider ${
+                    liveValidation.state === 'error'
+                      ? isLight
+                        ? 'text-rose-700'
+                        : 'text-rose-400'
+                      : liveValidation.state === 'warning'
+                        ? isLight
+                          ? 'text-amber-700'
+                          : 'text-amber-300'
+                        : liveValidation.state === 'success'
+                          ? isLight
+                            ? 'text-emerald-700'
+                            : 'text-emerald-400'
+                          : isLight
+                            ? 'text-red-700'
+                            : 'text-red-400'
+                  }`}
+                >
+                  Agnes · Smart Check
+                </span>
+                <p className={isLight ? 'text-zinc-700' : 'text-zinc-200'}>
+                  {liveValidation.message}
+                </p>
+              </div>
+            ) : null}
           </motion.div>
         )}
       </AnimatePresence>

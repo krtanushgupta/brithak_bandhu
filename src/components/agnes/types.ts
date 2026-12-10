@@ -32,9 +32,17 @@ export interface AgnesSystemSignals {
   unverifiedShiftsCount?: number;
   pendingWorkApprovalsCount?: number;
   pendingWagesInr?: number;
+  averageFeedbackRating?: number | null;
+  lowFeedbackCount?: number;
 }
 
 export interface AgnesChatMessage {
+  id?: string;
   sender: 'user' | 'agnes';
   text: string;
+  createdAt?: string | null;
+  model?: string;
+  toolsUsed?: string[];
+  streaming?: boolean;
+  isError?: boolean;
 }

@@ -330,10 +330,10 @@ export function LandingPage({ onReplayIntro }: LandingPageProps) {
                       · Agnes AI:{' '}
                       <span
                         className={
-                          configStatus.geminiConfigured ? 'text-emerald-400' : 'text-amber-400'
+                          configStatus.agnesConfigured ? 'text-emerald-400' : 'text-amber-400'
                         }
                       >
-                        {configStatus.geminiConfigured ? 'Active' : 'API key required'}
+                        {configStatus.agnesConfigured ? 'Active' : 'API key required'}
                       </span>
                     </p>
                   )}

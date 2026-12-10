@@ -55,6 +55,10 @@ service cloud.firestore {
       return arr is list && arr.size() <= maxLen && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 128));
     }
 
+    function isSkillListBounded(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || (arr[0] is string && arr[0].size() >= 1 && arr[0].size() <= 60));
+    }
+
     // --- Validation Blueprints ---
     function isValidUserAccount(data) {
       return data.keys().hasAll(['uid', 'displayName', 'accountType', 'verificationStatus', 'createdAt', 'updatedAt'])
@@ -121,13 +125,17 @@ service cloud.firestore {
 
     function isValidWorkerProfile(data) {
       return data.keys().hasAll(['userId', 'createdByUid', 'contractorId', 'builderId', 'displayName', 'trade', 'dailyWageInr', 'verificationStatus', 'isOpenForAssignment', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['userId', 'createdByUid', 'contractorId', 'builderId', 'displayName', 'trade', 'dailyWageInr', 'verificationStatus', 'isOpenForAssignment', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'createdByUid', 'contractorId', 'builderId', 'displayName', 'trade', 'workerCategory', 'skills', 'experienceYears', 'workProfileSummary', 'dailyWageInr', 'verificationStatus', 'isOpenForAssignment', 'createdAt', 'updatedAt'])
         && isValidId(data.userId)
         && isValidId(data.createdByUid)
         && isOptionalId(data.contractorId)
         && isOptionalId(data.builderId)
         && isStringBounded(data.displayName, 1, 100)
         && isStringBounded(data.trade, 1, 80)
+        && (!('workerCategory' in data) || data.workerCategory in ['skilled', 'profileless_dihadi'])
+        && (!('skills' in data) || isSkillListBounded(data.skills, 15))
+        && (!('experienceYears' in data) || (data.experienceYears is number && data.experienceYears >= 0 && data.experienceYears <= 60))
+        && (!('workProfileSummary' in data) || isStringBounded(data.workProfileSummary, 0, 300))
         && data.dailyWageInr is number && data.dailyWageInr >= 100 && data.dailyWageInr <= 50000
         && data.verificationStatus in ['Pending', 'Under Review', 'Verified', 'Rejected']
         && data.isOpenForAssignment is bool
@@ -369,6 +377,47 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidAgnesConversation(data) {
+      return data.keys().hasAll(['ownerUid', 'role', 'title', 'lastMessagePreview', 'messageCount', 'archived', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'role', 'title', 'lastMessagePreview', 'messageCount', 'archived', 'createdAt', 'updatedAt'])
+        && isValidId(data.ownerUid)
+        && data.role in ['builder', 'contractor', 'worker']
+        && isStringBounded(data.title, 1, 120)
+        && isStringBounded(data.lastMessagePreview, 0, 240)
+        && data.messageCount is int && data.messageCount >= 0 && data.messageCount <= 5000
+        && data.archived is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgnesConversationMessage(data) {
+      return data.keys().hasAll(['conversationId', 'ownerUid', 'sender', 'text', 'createdAt'])
+        && data.keys().hasOnly(['conversationId', 'ownerUid', 'sender', 'text', 'model', 'provider', 'toolsUsed', 'createdAt'])
+        && isValidId(data.conversationId)
+        && isValidId(data.ownerUid)
+        && data.sender in ['user', 'agnes']
+        && isStringBounded(data.text, 1, 8000)
+        && (!('model' in data) || isStringBounded(data.model, 0, 80))
+        && (!('provider' in data) || data.provider in ['', 'agnes', 'gemini', 'freellmapi'])
+        && (!('toolsUsed' in data) || (data.toolsUsed is list && data.toolsUsed.size() <= 8 && (data.toolsUsed.size() == 0 || (data.toolsUsed[0] is string && data.toolsUsed[0].size() <= 80))))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidFeedbackEntry(data) {
+      return data.keys().hasAll(['authorUid', 'authorName', 'authorRole', 'authorPersona', 'category', 'rating', 'comment', 'createdAt'])
+        && data.keys().hasOnly(['authorUid', 'authorName', 'authorRole', 'authorPersona', 'projectId', 'projectName', 'category', 'rating', 'comment', 'createdAt'])
+        && isValidId(data.authorUid)
+        && isStringBounded(data.authorName, 1, 100)
+        && data.authorRole in ['builder', 'contractor', 'worker']
+        && data.authorPersona in ['builder', 'contractor', 'skilled_worker', 'dihadi_worker']
+        && (!('projectId' in data) || isOptionalId(data.projectId))
+        && (!('projectName' in data) || isStringBounded(data.projectName, 0, 140))
+        && data.category in ['Wage Fairness', 'Site Safety', 'OTP & Check-In', 'Agnes AI Helpfulness', 'Contractor Coordination']
+        && data.rating is int && data.rating >= 1 && data.rating <= 5
+        && isStringBounded(data.comment, 5, 600)
+        && data.createdAt is timestamp;
+    }
+
     // --- Collection Rules ---
 
     // Admins (strictly read-only for self-check, no client self-promotion)
@@ -526,7 +575,7 @@ service cloud.firestore {
         && incoming().updatedAt == request.time
         && (
           isAdmin() ||
-          (existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'trade', 'dailyWageInr', 'isOpenForAssignment', 'updatedAt'])) ||
+          (existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'trade', 'workerCategory', 'skills', 'experienceYears', 'workProfileSummary', 'dailyWageInr', 'isOpenForAssignment', 'updatedAt'])) ||
           ((existing().contractorId == request.auth.uid || existing().isOpenForAssignment == true) && incoming().contractorId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['contractorId', 'builderId', 'dailyWageInr', 'updatedAt'])) ||
           (existing().userId == request.auth.uid && incoming().verificationStatus == 'Under Review' && existing().verificationStatus == 'Pending' && incoming().diff(existing()).affectedKeys().hasOnly(['verificationStatus', 'updatedAt']))
         );
@@ -1022,6 +1071,74 @@ service cloud.firestore {
         && isValidId(logId)
         && isValidAgnesAuditLog(incoming())
         && incoming().actorUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Agnes Conversations (Strict Owner-Only Isolation)
+    match /agnesConversations/{conversationId} {
+      allow get: if isSignedIn() && isValidId(conversationId) && resource.data.ownerUid == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerUid == request.auth.uid;
+      allow create: if isVerifiedUser()
+        && isValidId(conversationId)
+        && isValidAgnesConversation(incoming())
+        && incoming().ownerUid == request.auth.uid
+        && incoming().messageCount == 0
+        && incoming().archived == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(conversationId)
+        && isValidAgnesConversation(incoming())
+        && existing().ownerUid == request.auth.uid
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().role == existing().role
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['archived', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['lastMessagePreview', 'messageCount', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'lastMessagePreview', 'messageCount', 'updatedAt'])
+        );
+      allow delete: if false;
+
+      match /messages/{messageId} {
+        allow get: if isSignedIn()
+          && isValidId(conversationId)
+          && isValidId(messageId)
+          && resource.data.ownerUid == request.auth.uid
+          && get(/databases/$(database)/documents/agnesConversations/$(conversationId)).data.ownerUid == request.auth.uid;
+        allow list: if isSignedIn()
+          && isValidId(conversationId)
+          && resource.data.ownerUid == request.auth.uid
+          && get(/databases/$(database)/documents/agnesConversations/$(conversationId)).data.ownerUid == request.auth.uid;
+        allow create: if isVerifiedUser()
+          && isValidId(conversationId)
+          && isValidId(messageId)
+          && isValidAgnesConversationMessage(incoming())
+          && incoming().conversationId == conversationId
+          && incoming().ownerUid == request.auth.uid
+          && incoming().createdAt == request.time
+          && get(/databases/$(database)/documents/agnesConversations/$(conversationId)).data.ownerUid == request.auth.uid;
+        allow update, delete: if false;
+      }
+    }
+
+    // Feedback Entries (Append-only owner-scoped ratings & site sentiment)
+    match /feedbackEntries/{feedbackId} {
+      allow get: if isSignedIn() && isValidId(feedbackId) && (
+        resource.data.authorUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.authorUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(feedbackId)
+        && isValidFeedbackEntry(incoming())
+        && incoming().authorUid == request.auth.uid
         && incoming().createdAt == request.time;
       allow update, delete: if false;
     }

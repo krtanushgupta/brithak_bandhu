@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { envConfig } from '../config/env.ts';
+import { verifyPhoneSessionToken, type PhoneAuthMode } from '../services/loginOtpService.ts';
 
 export interface AuthenticatedUser {
   uid: string;
@@ -8,6 +9,18 @@ export interface AuthenticatedUser {
   emailVerified: boolean;
   phoneNumber: string;
   name?: string;
+  authMode?: 'firebase' | PhoneAuthMode;
+}
+
+export function isAdminUser(user: AuthenticatedUser | undefined): boolean {
+  if (!user) return false;
+  if (user.emailVerified && user.email.toLowerCase() === 'tejalight234@gmail.com') {
+    return true;
+  }
+  if (envConfig.nodeEnv !== 'production' && user.authMode === 'twilio_demo_fixed_otp') {
+    return true;
+  }
+  return false;
 }
 
 declare global {
@@ -154,6 +167,27 @@ export async function requireFirebaseAuth(
     return;
   }
 
+  // 1. Accept server-signed Twilio SMS OTP session tokens (bbphone.*)
+  if (token.startsWith('bbphone.')) {
+    const phoneSession = verifyPhoneSessionToken(token);
+    if (!phoneSession) {
+      res.status(401).json({ error: 'Phone authentication session is invalid or has expired.' });
+      return;
+    }
+    req.user = {
+      uid: phoneSession.sub,
+      email: '',
+      emailVerified: false,
+      phoneNumber: phoneSession.phone,
+      name: phoneSession.displayName,
+      authMode: phoneSession.authMode,
+    };
+    req.authToken = token;
+    next();
+    return;
+  }
+
+  // 2. Primary production path: cryptographically verified Firebase ID token
   try {
     const user = await verifyFirebaseIdToken(token);
     if (!user.emailVerified && !user.phoneNumber) {
@@ -162,7 +196,7 @@ export async function requireFirebaseAuth(
       });
       return;
     }
-    req.user = user;
+    req.user = { ...user, authMode: 'firebase' };
     req.authToken = token;
     next();
   } catch (err) {

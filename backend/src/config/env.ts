@@ -15,7 +15,7 @@ export interface BundledFirebaseConfig {
 
 export function cleanEnvValue(raw: string | undefined): string {
   const trimmed = (raw || '').trim();
-  if (!trimmed || /^(MY_|YOUR_|REPLACE_|<.+>)/i.test(trimmed)) {
+  if (!trimmed || /^(MY_|YOUR_|REPLACE_|<.+>|remixed-project-id)/i.test(trimmed)) {
     return '';
   }
   return trimmed;
@@ -35,28 +35,61 @@ export function loadBundledFirebaseConfig(): BundledFirebaseConfig {
 
 function resolveFirebaseServerConfig(): { projectId: string; firestoreDatabaseId: string } {
   const bundled = loadBundledFirebaseConfig();
+  const bundledProjectId = cleanEnvValue(bundled.projectId);
+  if (bundledProjectId) {
+    return {
+      projectId: bundledProjectId,
+      firestoreDatabaseId: cleanEnvValue(bundled.firestoreDatabaseId) || '(default)',
+    };
+  }
   return {
     projectId:
       cleanEnvValue(process.env.FIREBASE_PROJECT_ID) ||
-      cleanEnvValue(process.env.VITE_FIREBASE_PROJECT_ID) ||
-      cleanEnvValue(bundled.projectId),
+      cleanEnvValue(process.env.VITE_FIREBASE_PROJECT_ID),
     firestoreDatabaseId:
       cleanEnvValue(process.env.FIRESTORE_DATABASE_ID) ||
       cleanEnvValue(process.env.VITE_FIREBASE_DATABASE_ID) ||
-      cleanEnvValue(bundled.firestoreDatabaseId) ||
       '(default)',
   };
 }
 
 const fbConfig = resolveFirebaseServerConfig();
 
+const nodeEnvResolved = cleanEnvValue(process.env.NODE_ENV) || 'development';
+const rawCashDelayMinutes = Number(cleanEnvValue(process.env.CASH_CONFIRMATION_SMS_DELAY_MINUTES) || 150);
+const clampedCashDelayMinutes = Number.isFinite(rawCashDelayMinutes)
+  ? Math.min(180, Math.max(120, Math.round(rawCashDelayMinutes)))
+  : 150;
+
+const rawCashDeadlineHours = Number(
+  cleanEnvValue(process.env.CASH_CONFIRMATION_RESPONSE_DEADLINE_HOURS) || 24,
+);
+const clampedCashDeadlineHours = Number.isFinite(rawCashDeadlineHours)
+  ? Math.min(168, Math.max(1, Math.round(rawCashDeadlineHours)))
+  : 24;
+
+// MVP Demo Fixed-OTP Guard: Strictly isolated to non-production environments.
+// Never enabled in NODE_ENV=production so demo credentials can never become production auth.
+const demoPhoneFlagRaw = cleanEnvValue(process.env.DEMO_PHONE_AUTH_ENABLED).toLowerCase();
+const demoPhoneAuthEnabled =
+  nodeEnvResolved !== 'production' && demoPhoneFlagRaw !== 'false';
+const demoPhoneNumberRaw =
+  cleanEnvValue(process.env.DEMO_PHONE_NUMBER) ||
+  (demoPhoneAuthEnabled ? '+917563965747' : '');
+const demoPhoneOtpRaw =
+  cleanEnvValue(process.env.DEMO_PHONE_OTP) ||
+  (demoPhoneAuthEnabled ? '789456' : '');
+
 export const envConfig = {
   port: Number(process.env.PORT || 3000),
-  nodeEnv: cleanEnvValue(process.env.NODE_ENV) || 'development',
+  nodeEnv: nodeEnvResolved,
   appUrl: cleanEnvValue(process.env.APP_URL) || 'http://localhost:3000',
   firebaseProjectId: fbConfig.projectId,
   firestoreDatabaseId: fbConfig.firestoreDatabaseId,
-  geminiApiKey: cleanEnvValue(process.env.GEMINI_API_KEY),
+  agnesApiKey: cleanEnvValue(process.env.AGNES_API_KEY),
+  agnesApiBaseUrl: cleanEnvValue(process.env.AGNES_API_BASE_URL) || 'https://apihub.agnes-ai.com/v1',
+  agnesModel: cleanEnvValue(process.env.AGNES_MODEL) || 'agnes-2.5-flash',
+  agnesTimeoutMs: Number(cleanEnvValue(process.env.AGNES_TIMEOUT_MS) || 30_000),
   razorpayKeyId: cleanEnvValue(process.env.RAZORPAY_KEY_ID),
   razorpayKeySecret: cleanEnvValue(process.env.RAZORPAY_KEY_SECRET),
   razorpayWebhookSecret: cleanEnvValue(process.env.RAZORPAY_WEBHOOK_SECRET),
@@ -66,8 +99,15 @@ export const envConfig = {
   twilioFromNumber: cleanEnvValue(process.env.TWILIO_FROM_NUMBER),
   twilioVerifyServiceSid: cleanEnvValue(process.env.TWILIO_VERIFY_SERVICE_SID),
   allowDevMockVerification:
-    (cleanEnvValue(process.env.NODE_ENV) || 'development') !== 'production' &&
+    nodeEnvResolved !== 'production' &&
     cleanEnvValue(process.env.ALLOW_DEV_MOCK_VERIFICATION).toLowerCase() === 'true',
+  demoPhoneAuthEnabled:
+    demoPhoneAuthEnabled && Boolean(demoPhoneNumberRaw) && /^\d{6}$/.test(demoPhoneOtpRaw),
+  demoPhoneNumber: demoPhoneAuthEnabled ? demoPhoneNumberRaw : '',
+  demoPhoneOtp: demoPhoneAuthEnabled && /^\d{6}$/.test(demoPhoneOtpRaw) ? demoPhoneOtpRaw : '',
+  cashConfirmationSmsDelayMinutes: clampedCashDelayMinutes,
+  cashConfirmationResponseDeadlineHours: clampedCashDeadlineHours,
+  cashDbPath: cleanEnvValue(process.env.CASH_DB_PATH) || '',
 };
 
 export interface StartupConfigReport {
@@ -84,7 +124,7 @@ export interface StartupConfigReport {
     configured: boolean;
     missingVars: string[];
   };
-  gemini: {
+  agnesAi: {
     configured: boolean;
     missingVars: string[];
   };
@@ -119,17 +159,17 @@ export function validateStartupConfig(
   const firebaseMissing: string[] = [];
 
   for (const field of firebaseFields) {
+    const fromBundled = cleanEnvValue(bundled[field.bundledKey]);
     const fromEnv =
       cleanEnvValue(envSource[field.envVar]) ||
       (field.envVar === 'VITE_FIREBASE_PROJECT_ID'
         ? cleanEnvValue(envSource.FIREBASE_PROJECT_ID)
         : '');
-    const fromBundled = cleanEnvValue(bundled[field.bundledKey]);
 
-    if (fromEnv) {
-      envCount += 1;
-    } else if (fromBundled) {
+    if (fromBundled) {
       bundledCount += 1;
+    } else if (fromEnv) {
+      envCount += 1;
     } else {
       firebaseMissing.push(field.envVar);
     }
@@ -156,8 +196,8 @@ export function validateStartupConfig(
   if (!cleanEnvValue(envSource.TWILIO_AUTH_TOKEN)) twilioSmsMissing.push('TWILIO_AUTH_TOKEN');
   if (!cleanEnvValue(envSource.TWILIO_FROM_NUMBER)) twilioSmsMissing.push('TWILIO_FROM_NUMBER');
 
-  const geminiMissing: string[] = [];
-  if (!cleanEnvValue(envSource.GEMINI_API_KEY)) geminiMissing.push('GEMINI_API_KEY');
+  const agnesAiMissing: string[] = [];
+  if (!cleanEnvValue(envSource.AGNES_API_KEY)) agnesAiMissing.push('AGNES_API_KEY');
 
   const razorpayRouteEnabled =
     cleanEnvValue(envSource.RAZORPAY_ROUTE_ENABLED).toLowerCase() === 'true';
@@ -188,9 +228,9 @@ export function validateStartupConfig(
       configured: twilioSmsMissing.length === 0,
       missingVars: twilioSmsMissing,
     },
-    gemini: {
-      configured: geminiMissing.length === 0,
-      missingVars: geminiMissing,
+    agnesAi: {
+      configured: agnesAiMissing.length === 0,
+      missingVars: agnesAiMissing,
     },
     razorpay: {
       routeEnabled: razorpayRouteEnabled,
@@ -224,9 +264,9 @@ export function formatStartupConfigLines(report: StartupConfigReport): string[] 
   );
 
   lines.push(
-    report.gemini.configured
-      ? '  - Agnes AI (Gemini API): READY'
-      : `  - Agnes AI (Gemini API): MISSING [${report.gemini.missingVars.join(', ')}]`,
+    report.agnesAi.configured
+      ? '  - Agnes AI Official API (https://apihub.agnes-ai.com/v1): READY'
+      : `  - Agnes AI Official API (https://apihub.agnes-ai.com/v1): MISSING [${report.agnesAi.missingVars.join(', ')}]`,
   );
 
   if (report.razorpay.routeEnabled) {
@@ -269,7 +309,7 @@ export function logStartupConfigCheck(
 export function getPublicConfigStatus() {
   const razorpayConfigured = Boolean(envConfig.razorpayKeyId && envConfig.razorpayKeySecret);
   const webhookConfigured = Boolean(envConfig.razorpayWebhookSecret);
-  const geminiConfigured = Boolean(envConfig.geminiApiKey);
+  const agnesConfigured = Boolean(envConfig.agnesApiKey);
   const smsProviderConfigured = Boolean(
     envConfig.twilioAccountSid && envConfig.twilioAuthToken && envConfig.twilioFromNumber,
   );
@@ -278,7 +318,7 @@ export function getPublicConfigStatus() {
   );
 
   return {
-    geminiConfigured,
+    agnesConfigured,
     razorpayConfigured,
     razorpayKeyId: razorpayConfigured ? envConfig.razorpayKeyId : null,
     razorpayMode: razorpayConfigured
@@ -291,6 +331,8 @@ export function getPublicConfigStatus() {
       razorpayConfigured && webhookConfigured && envConfig.razorpayRouteEnabled,
     smsProviderConfigured,
     twilioVerifyConfigured,
+    demoPhoneAuthEnabled: envConfig.demoPhoneAuthEnabled,
+    cashConfirmationDelayMinutes: envConfig.cashConfirmationSmsDelayMinutes,
     devMockVerificationEnabled: envConfig.allowDevMockVerification,
     environment: envConfig.nodeEnv,
   };

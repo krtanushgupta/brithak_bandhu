@@ -17,9 +17,14 @@ import type {
   AccountRole,
   AgnesAuditLogRecord,
   AgnesCaseRecord,
+  AgnesConversationMessageRecord,
+  AgnesConversationRecord,
   AttendanceRecord,
   ContractorProfile,
+  DemoPersonaId,
   DisputeRecord,
+  FeedbackCategory,
+  FeedbackEntryRecord,
   MessageRecord,
   NotificationRecord,
   PaymentEvent,
@@ -31,10 +36,19 @@ import type {
   UserPrivatePii,
   VerificationRecord,
   VerificationStatus,
+  WorkerCategory,
   WorkerProfile,
   WorkProof,
   WorkRecord,
 } from '../types';
+
+function sanitizeSkills(skills?: string[]): string[] {
+  if (!Array.isArray(skills)) return [];
+  return skills
+    .map((s) => String(s || '').trim().slice(0, 60))
+    .filter(Boolean)
+    .slice(0, 15);
+}
 
 function clamp(str: string, max: number): string {
   return str.trim().slice(0, max);
@@ -86,6 +100,10 @@ export async function registerUserAccount(params: {
   accountType: AccountRole;
   organization: string;
   trade: string;
+  workerCategory?: WorkerCategory;
+  skills?: string[];
+  experienceYears?: number;
+  workProfileSummary?: string;
   phone: string;
   phoneVerified?: boolean;
   phoneVerifiedAt?: string;
@@ -153,6 +171,14 @@ export async function registerUserAccount(params: {
     });
   } else {
     const wage = Math.min(50000, Math.max(100, Math.round(params.dailyWageInr || 750)));
+    const category: WorkerCategory =
+      params.workerCategory ||
+      (safeTrade.toLowerCase().includes('dihadi') ? 'profileless_dihadi' : 'skilled');
+    const cleanSkills = category === 'skilled' ? sanitizeSkills(params.skills) : [];
+    const expYears =
+      category === 'skilled' && typeof params.experienceYears === 'number'
+        ? Math.max(0, Math.min(60, Math.round(params.experienceYears)))
+        : 0;
     batch.set(doc(db, 'workers', params.uid), {
       userId: params.uid,
       createdByUid: params.uid,
@@ -160,6 +186,11 @@ export async function registerUserAccount(params: {
       builderId: '',
       displayName: safeName,
       trade: safeTrade,
+      workerCategory: category,
+      skills: cleanSkills,
+      experienceYears: expYears,
+      workProfileSummary:
+        category === 'skilled' ? clamp(params.workProfileSummary || '', 300) : '',
       dailyWageInr: wage,
       verificationStatus: 'Pending',
       isOpenForAssignment: true,
@@ -340,8 +371,15 @@ export async function createManagedWorker(params: {
   displayName: string;
   trade: string;
   dailyWageInr: number;
+  workerCategory?: WorkerCategory;
+  skills?: string[];
+  experienceYears?: number;
+  workProfileSummary?: string;
 }): Promise<string> {
   const id = makeDocId('wrk');
+  const category: WorkerCategory =
+    params.workerCategory ||
+    (params.trade.toLowerCase().includes('dihadi') ? 'profileless_dihadi' : 'skilled');
   try {
     await setDoc(doc(db, 'workers', id), {
       userId: id,
@@ -350,6 +388,14 @@ export async function createManagedWorker(params: {
       builderId: params.builderId,
       displayName: clamp(params.displayName, 100),
       trade: clamp(params.trade, 80),
+      workerCategory: category,
+      skills: category === 'skilled' ? sanitizeSkills(params.skills) : [],
+      experienceYears:
+        category === 'skilled'
+          ? Math.max(0, Math.min(60, Math.round(params.experienceYears || 0)))
+          : 0,
+      workProfileSummary:
+        category === 'skilled' ? clamp(params.workProfileSummary || '', 300) : '',
       dailyWageInr: Math.min(50000, Math.max(100, Math.round(params.dailyWageInr))),
       verificationStatus: 'Pending',
       isOpenForAssignment: false,
@@ -360,6 +406,81 @@ export async function createManagedWorker(params: {
   } catch (err) {
     handleFirestoreError(err, OperationType.CREATE, `workers/${id}`);
   }
+}
+
+export async function updateSkilledWorkerProfile(params: {
+  uid: string;
+  displayName: string;
+  trade: string;
+  skills: string[];
+  experienceYears: number;
+  workProfileSummary: string;
+  dailyWageInr: number;
+}) {
+  const safeTrade = clamp(params.trade || 'Skilled Construction Trade', 80);
+  const safeName = clamp(params.displayName || 'Worker', 100);
+  const safeSkills = sanitizeSkills(params.skills);
+  const safeExp = Math.max(0, Math.min(60, Math.round(params.experienceYears || 0)));
+  const safeSummary = clamp(params.workProfileSummary || '', 300);
+  const safeWage = Math.min(50000, Math.max(100, Math.round(params.dailyWageInr || 950)));
+
+  try {
+    const workerRef = doc(db, 'workers', params.uid);
+    const snap = await getDoc(workerRef);
+    if (snap.exists()) {
+      await updateDoc(workerRef, {
+        displayName: safeName,
+        trade: safeTrade,
+        workerCategory: 'skilled',
+        skills: safeSkills,
+        experienceYears: safeExp,
+        workProfileSummary: safeSummary,
+        dailyWageInr: safeWage,
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await setDoc(workerRef, {
+        userId: params.uid,
+        createdByUid: params.uid,
+        contractorId: '',
+        builderId: '',
+        displayName: safeName,
+        trade: safeTrade,
+        workerCategory: 'skilled',
+        skills: safeSkills,
+        experienceYears: safeExp,
+        workProfileSummary: safeSummary,
+        dailyWageInr: safeWage,
+        verificationStatus: 'Pending',
+        isOpenForAssignment: true,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await updateDoc(doc(db, 'users', params.uid), {
+      trade: safeTrade,
+      updatedAt: serverTimestamp(),
+    }).catch(() => undefined);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `workers/${params.uid}`);
+  }
+}
+
+export async function batchVerifyAndLockAttendance(attendanceIds: string[]): Promise<number> {
+  let lockedCount = 0;
+  for (const attId of attendanceIds) {
+    try {
+      await updateDoc(doc(db, 'attendance', attId), {
+        status: 'Verified',
+        locked: true,
+        updatedAt: serverTimestamp(),
+      });
+      lockedCount += 1;
+    } catch (err) {
+      handleFirestoreError(err, OperationType.UPDATE, `attendance/${attId}`);
+    }
+  }
+  return lockedCount;
 }
 
 export async function associateWorkerWithContractor(
@@ -1213,124 +1334,550 @@ export async function saveAgnesCaseAndAudit(params: {
   }
 }
 
-// Explicit user-triggered sample site setup (<= 8 documents, strictly bound to current user)
+// --- Agnes Persistent Conversations (Strict Owner-Only Isolation) ---
+export async function listAgnesConversations(uid: string): Promise<AgnesConversationRecord[]> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'agnesConversations'), where('ownerUid', '==', uid), limit(30)),
+    );
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<AgnesConversationRecord, 'id'>) }))
+      .filter((conv) => !conv.archived)
+      .sort(
+        (a, b) =>
+          (b.updatedAt?.toMillis() || b.createdAt?.toMillis() || 0) -
+          (a.updatedAt?.toMillis() || a.createdAt?.toMillis() || 0),
+      );
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'agnesConversations');
+  }
+}
+
+export async function createAgnesConversation(params: {
+  ownerUid: string;
+  role: AccountRole;
+  title?: string;
+}): Promise<AgnesConversationRecord> {
+  const id = makeDocId('agconv');
+  const safeTitle = clamp(params.title || 'New Agnes Conversation', 120) || 'New Agnes Conversation';
+  const ts = serverTimestamp();
+
+  try {
+    await setDoc(doc(db, 'agnesConversations', id), {
+      ownerUid: params.ownerUid,
+      role: params.role,
+      title: safeTitle,
+      lastMessagePreview: '',
+      messageCount: 0,
+      archived: false,
+      createdAt: ts,
+      updatedAt: ts,
+    });
+    return {
+      id,
+      ownerUid: params.ownerUid,
+      role: params.role,
+      title: safeTitle,
+      lastMessagePreview: '',
+      messageCount: 0,
+      archived: false,
+      createdAt: null,
+      updatedAt: null,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `agnesConversations/${id}`);
+  }
+}
+
+export async function listAgnesConversationMessages(
+  conversationId: string,
+  ownerUid: string,
+): Promise<AgnesConversationMessageRecord[]> {
+  const path = `agnesConversations/${conversationId}/messages`;
+  try {
+    const snap = await getDocs(
+      query(collection(db, path), where('ownerUid', '==', ownerUid), limit(80)),
+    );
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<AgnesConversationMessageRecord, 'id'>) }))
+      .sort((a, b) => (a.createdAt?.toMillis() || 0) - (b.createdAt?.toMillis() || 0));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function appendAgnesConversationMessage(params: {
+  conversationId: string;
+  ownerUid: string;
+  sender: 'user' | 'agnes';
+  text: string;
+  model?: string;
+  provider?: '' | 'agnes' | 'gemini';
+  toolsUsed?: string[];
+  nextMessageCount: number;
+  nextTitle?: string;
+}): Promise<string> {
+  const messageId = makeDocId('agmsg');
+  const safeText = clamp(params.text, 8000) || '.';
+  const safePreview = clamp(safeText.replace(/\s+/g, ' '), 240);
+  const safeCount = Math.max(0, Math.min(5000, Math.round(params.nextMessageCount)));
+  const safeTools = (params.toolsUsed || [])
+    .slice(0, 8)
+    .map((t) => clamp(t, 80))
+    .filter(Boolean);
+  const ts = serverTimestamp();
+
+  const batch = writeBatch(db);
+  batch.set(doc(db, 'agnesConversations', params.conversationId, 'messages', messageId), {
+    conversationId: params.conversationId,
+    ownerUid: params.ownerUid,
+    sender: params.sender,
+    text: safeText,
+    model: clamp(params.model || '', 80),
+    provider: params.provider === 'agnes' || params.provider === 'gemini' ? params.provider : '',
+    toolsUsed: safeTools,
+    createdAt: ts,
+  });
+
+  const cleanTitle = params.nextTitle ? clamp(params.nextTitle, 120) : '';
+  if (cleanTitle) {
+    batch.update(doc(db, 'agnesConversations', params.conversationId), {
+      title: cleanTitle,
+      lastMessagePreview: safePreview,
+      messageCount: safeCount,
+      updatedAt: ts,
+    });
+  } else {
+    batch.update(doc(db, 'agnesConversations', params.conversationId), {
+      lastMessagePreview: safePreview,
+      messageCount: safeCount,
+      updatedAt: ts,
+    });
+  }
+
+  try {
+    await batch.commit();
+    return messageId;
+  } catch (err) {
+    handleFirestoreError(
+      err,
+      OperationType.WRITE,
+      `agnesConversations/${params.conversationId}/messages/${messageId}`,
+    );
+  }
+}
+
+export async function archiveAgnesConversation(conversationId: string): Promise<void> {
+  try {
+    await updateDoc(doc(db, 'agnesConversations', conversationId), {
+      archived: true,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `agnesConversations/${conversationId}`);
+  }
+}
+
+
+// --- Feedback Intelligence (/feedbackEntries) ---
+export async function listFeedbackEntriesForUser(uid: string): Promise<FeedbackEntryRecord[]> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'feedbackEntries'), where('authorUid', '==', uid), limit(50)),
+    );
+    return snap.docs
+      .map((d) => ({ id: d.id, ...(d.data() as Omit<FeedbackEntryRecord, 'id'>) }))
+      .sort((a, b) => (b.createdAt?.toMillis?.() || 0) - (a.createdAt?.toMillis?.() || 0));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'feedbackEntries');
+  }
+}
+
+export async function createFeedbackEntry(params: {
+  authorUid: string;
+  authorName: string;
+  authorRole: AccountRole;
+  authorPersona: DemoPersonaId;
+  projectId?: string;
+  projectName?: string;
+  category: FeedbackCategory;
+  rating: number;
+  comment: string;
+}): Promise<string> {
+  const id = makeDocId('fbk');
+  const safeRating = Math.min(5, Math.max(1, Math.round(params.rating)));
+  try {
+    await setDoc(doc(db, 'feedbackEntries', id), {
+      authorUid: params.authorUid,
+      authorName: clamp(params.authorName || 'Site Member', 100),
+      authorRole: params.authorRole,
+      authorPersona: params.authorPersona,
+      projectId: params.projectId ? clamp(params.projectId, 128) : '',
+      projectName: params.projectName ? clamp(params.projectName, 140) : '',
+      category: params.category,
+      rating: safeRating,
+      comment: clamp(params.comment, 600),
+      createdAt: serverTimestamp(),
+    });
+    return id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `feedbackEntries/${id}`);
+  }
+}
+
+function getYesterdayDateKey(): string {
+  const d = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+// Explicit user-triggered interconnected 4-persona demo site setup (strictly bound to current user's UID
+// so switching across Builder, Contractor, Skilled Worker, and Profile-Less Dihadi Worker stays 100% consistent)
 export async function bootstrapConnectedSiteWorkspace(params: {
   uid: string;
   displayName: string;
   role: AccountRole;
 }) {
   const ts = serverTimestamp();
-  const projectId = makeDocId('proj');
-  const assignmentId = makeDocId('asgn');
-  const dateKey = getTodayDateKey();
-  const attendanceId = makeDeterministicAttendanceId(assignmentId, dateKey);
-  const workRecordId = makeDocId('wrkrec');
-  const workerDocId = params.role === 'worker' ? params.uid : makeDocId('wrk');
-  const contractorDocId = params.role === 'contractor' ? params.uid : makeDocId('ctr');
-  const builderUid = params.role === 'builder' ? params.uid : params.uid;
-  const contractorUid = params.role === 'contractor' ? params.uid : contractorDocId;
-  const workerUid = params.role === 'worker' ? params.uid : workerDocId;
+  const todayKey = getTodayDateKey();
+  const yesterdayKey = getYesterdayDateKey();
 
-  // Create project and siteAssignment first so relational exists() & get() checks pass for attendance
-  await setDoc(doc(db, 'projects', projectId), {
-    builderId: builderUid,
-    builderName: params.role === 'builder' ? clamp(params.displayName, 100) : 'Apex Infrastructure Group',
+  const projectPrimaryId = makeDocId('proj');
+  const projectSecondaryId = makeDocId('proj');
+  const contractorPrimaryId = makeDocId('ctr');
+  const contractorSecondaryId = makeDocId('ctr');
+  const skilledWorkerDocId = makeDocId('wrk');
+  const skilledCarpenterDocId = makeDocId('wrk');
+  const dihadiWorkerDocId = makeDocId('wrk');
+  const skilledAssignmentId = makeDocId('asgn');
+  const carpenterAssignmentId = makeDocId('asgn');
+  const dihadiAssignmentId = makeDocId('asgn');
+
+  const lockedSkilledAttId = makeDeterministicAttendanceId(skilledAssignmentId, yesterdayKey);
+  const lockedCarpenterAttId = makeDeterministicAttendanceId(carpenterAssignmentId, yesterdayKey);
+  const lockedDihadiAttId = makeDeterministicAttendanceId(dihadiAssignmentId, yesterdayKey);
+  const todaySkilledAttId = makeDeterministicAttendanceId(skilledAssignmentId, todayKey);
+  const todayDihadiAttId = makeDeterministicAttendanceId(dihadiAssignmentId, todayKey);
+
+  const skilledWorkRecordId = makeDocId('wrkrec');
+  const dihadiWorkRecordId = makeDocId('wrkrec');
+  const skilledPaymentId = makeDocId('pay');
+  const dihadiPaymentId = makeDocId('pay');
+  const skilledPaymentEventId = makeDocId('pevt');
+  const dihadiPaymentEventId = makeDocId('pevt');
+  const skilledDisputeId = makeDocId('disp');
+  const dihadiDisputeId = makeDocId('disp');
+
+  const builderDisplay =
+    params.role === 'builder' ? clamp(params.displayName, 100) : 'Rajeshwar Kulkarni · Apex Infra';
+  const contractorDisplay =
+    params.role === 'contractor' ? clamp(params.displayName, 100) : 'Deshmukh Civil Works LLP';
+
+  // Step 1: Commit projects, contractors, and workers (2 Skilled + 1 Profile-Less Dihadi)
+  const projectsBatch = writeBatch(db);
+  projectsBatch.set(doc(db, 'projects', projectPrimaryId), {
+    builderId: params.uid,
+    builderName: builderDisplay,
     name: 'CodeRED Horizon Tower — Block B',
     siteLocation: 'Whitefield East Corridor, Bengaluru',
     siteCode: 'CR-HTB-26',
     budgetInr: 45000000,
-    progressPercent: 42,
+    progressPercent: 48,
     status: 'Active',
-    contractorIds: [contractorUid, params.uid].filter((v, i, a) => a.indexOf(v) === i),
-    workerIds: [workerUid, params.uid].filter((v, i, a) => a.indexOf(v) === i),
+    contractorIds: [params.uid, contractorPrimaryId],
+    workerIds: [params.uid, skilledWorkerDocId, skilledCarpenterDocId],
     createdAt: ts,
     updatedAt: ts,
   });
 
-  await setDoc(doc(db, 'siteAssignments', assignmentId), {
-    projectId,
-    projectName: 'CodeRED Horizon Tower — Block B',
-    builderId: builderUid,
+  projectsBatch.set(doc(db, 'projects', projectSecondaryId), {
+    builderId: params.uid,
+    builderName: builderDisplay,
+    name: 'Metro Depot Phase II — Pier Yard',
+    siteLocation: 'Hebbal Outer Ring Road, Bengaluru',
+    siteCode: 'MD-PY2-26',
+    budgetInr: 28000000,
+    progressPercent: 64,
+    status: 'Active',
+    contractorIds: [params.uid, contractorSecondaryId],
+    workerIds: [params.uid, dihadiWorkerDocId],
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  projectsBatch.set(doc(db, 'contractors', contractorPrimaryId), {
+    userId: contractorPrimaryId,
+    createdByUid: params.uid,
+    builderId: params.uid,
+    displayName: 'Vikram Deshmukh',
+    firmName: 'Deshmukh Civil Works LLP',
+    specialization: 'RCC & Structural Framing',
+    isOpenForAssignment: false,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  projectsBatch.set(doc(db, 'contractors', contractorSecondaryId), {
+    userId: contractorSecondaryId,
+    createdByUid: params.uid,
+    builderId: params.uid,
+    displayName: 'Suresh Naidu',
+    firmName: 'Naidu Site Logistics',
+    specialization: 'Formwork & Daily Dihadi Crew',
+    isOpenForAssignment: false,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  projectsBatch.set(doc(db, 'workers', skilledWorkerDocId), {
+    userId: skilledWorkerDocId,
+    createdByUid: params.uid,
     contractorId: params.uid,
-    contractorName:
-      params.role === 'contractor' ? clamp(params.displayName, 100) : 'Deshmukh Civil Works LLP',
-    workerId: workerUid,
-    workerName: params.role === 'worker' ? clamp(params.displayName, 100) : 'Ramesh Kumar Yadav',
+    builderId: params.uid,
+    displayName: 'Ramesh Kumar Yadav',
     trade: 'Structural Steel & Bar Bending',
-    dailyWageInr: 850,
+    workerCategory: 'skilled',
+    skills: ['Rebar Tying', 'Stirrup Bending', 'Blueprint Reading', 'Column Alignment'],
+    experienceYears: 7,
+    workProfileSummary:
+      '7+ years RCC bar-bending and structural column cage specialist across Bengaluru towers.',
+    dailyWageInr: 950,
+    verificationStatus: 'Verified',
+    isOpenForAssignment: false,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  projectsBatch.set(doc(db, 'workers', skilledCarpenterDocId), {
+    userId: skilledCarpenterDocId,
+    createdByUid: params.uid,
+    contractorId: params.uid,
+    builderId: params.uid,
+    displayName: 'Imran Ansari',
+    trade: 'Formwork & Shuttering Carpenter',
+    workerCategory: 'skilled',
+    skills: ['Slab Shuttering', 'Centering', 'Plumb Leveling'],
+    experienceYears: 5,
+    workProfileSummary: '5 years commercial slab shuttering and high-rise formwork installation.',
+    dailyWageInr: 880,
+    verificationStatus: 'Verified',
+    isOpenForAssignment: false,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  projectsBatch.set(doc(db, 'workers', dihadiWorkerDocId), {
+    userId: dihadiWorkerDocId,
+    createdByUid: params.uid,
+    contractorId: params.uid,
+    builderId: params.uid,
+    displayName: 'Sunil Paswan',
+    trade: 'Daily-Wage Dihadi Helper (Zero-Profile)',
+    workerCategory: 'profileless_dihadi',
+    skills: [],
+    experienceYears: 0,
+    workProfileSummary: '',
+    dailyWageInr: 650,
+    verificationStatus: 'Pending',
+    isOpenForAssignment: false,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  try {
+    await projectsBatch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `projects/${projectPrimaryId}`);
+  }
+
+  // Step 2: Commit interconnected siteAssignments (2 Skilled + 1 Profile-Less Dihadi)
+  const assignBatch = writeBatch(db);
+  assignBatch.set(doc(db, 'siteAssignments', skilledAssignmentId), {
+    projectId: projectPrimaryId,
+    projectName: 'CodeRED Horizon Tower — Block B',
+    builderId: params.uid,
+    contractorId: params.uid,
+    contractorName: contractorDisplay,
+    workerId: params.uid,
+    workerName: 'Ramesh Kumar Yadav',
+    trade: 'Structural Steel & Bar Bending',
+    dailyWageInr: 950,
     workerAcknowledged: true,
     status: 'Active',
     createdAt: ts,
     updatedAt: ts,
   });
 
-  const batch = writeBatch(db);
-
-  if (params.role !== 'worker') {
-    batch.set(doc(db, 'workers', workerUid), {
-      userId: workerUid,
-      createdByUid: params.uid,
-      contractorId: params.uid,
-      builderId: params.uid,
-      displayName: 'Ramesh Kumar Yadav',
-      trade: 'Structural Steel & Bar Bending',
-      dailyWageInr: 850,
-      verificationStatus: 'Pending',
-      isOpenForAssignment: false,
-      createdAt: ts,
-      updatedAt: ts,
-    });
-  }
-
-  if (params.role === 'builder') {
-    batch.set(doc(db, 'contractors', contractorUid), {
-      userId: contractorUid,
-      createdByUid: params.uid,
-      builderId: params.uid,
-      displayName: 'Vikram Deshmukh',
-      firmName: 'Deshmukh Civil Works LLP',
-      specialization: 'RCC & Structural Framing',
-      isOpenForAssignment: false,
-      createdAt: ts,
-      updatedAt: ts,
-    });
-  }
-
-  batch.set(doc(db, 'attendance', attendanceId), {
-    projectId,
+  assignBatch.set(doc(db, 'siteAssignments', carpenterAssignmentId), {
+    projectId: projectPrimaryId,
     projectName: 'CodeRED Horizon Tower — Block B',
-    assignmentId,
-    builderId: builderUid,
+    builderId: params.uid,
     contractorId: params.uid,
-    workerId: workerUid,
-    workerName: params.role === 'worker' ? clamp(params.displayName, 100) : 'Ramesh Kumar Yadav',
-    dateKey,
+    contractorName: contractorDisplay,
+    workerId: params.uid,
+    workerName: 'Imran Ansari',
+    trade: 'Formwork & Shuttering Carpenter',
+    dailyWageInr: 880,
+    workerAcknowledged: true,
+    status: 'Active',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  assignBatch.set(doc(db, 'siteAssignments', dihadiAssignmentId), {
+    projectId: projectSecondaryId,
+    projectName: 'Metro Depot Phase II — Pier Yard',
+    builderId: params.uid,
+    contractorId: params.uid,
+    contractorName: 'Naidu Site Logistics',
+    workerId: params.uid,
+    workerName: 'Sunil Paswan',
+    trade: 'Daily-Wage Dihadi Helper (Zero-Profile)',
+    dailyWageInr: 650,
+    workerAcknowledged: true,
+    status: 'Active',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  try {
+    await assignBatch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `siteAssignments/${skilledAssignmentId}`);
+  }
+
+  // Step 3: Commit 5 interconnected Attendance shifts, 2 Work Records, 2 Payments + Events, and 2 Disputes
+  const opsBatch = writeBatch(db);
+
+  opsBatch.set(doc(db, 'attendance', lockedSkilledAttId), {
+    projectId: projectPrimaryId,
+    projectName: 'CodeRED Horizon Tower — Block B',
+    assignmentId: skilledAssignmentId,
+    builderId: params.uid,
+    contractorId: params.uid,
+    workerId: params.uid,
+    workerName: 'Ramesh Kumar Yadav',
+    dateKey: yesterdayKey,
     shiftType: 'Full Day',
-    wageEarnedInr: 850,
+    wageEarnedInr: 950,
     status: 'Marked',
-    workerAcknowledged: params.role === 'worker',
+    workerAcknowledged: true,
     otpVerified: false,
     otpAttestationHash: '',
     gpsCoords: '12.9698, 77.7500',
-    evidenceSource: params.role === 'worker' ? 'Worker' : 'Contractor',
+    evidenceSource: 'Contractor',
     locked: false,
     recordedByUid: params.uid,
     createdAt: ts,
     updatedAt: ts,
   });
 
-  batch.set(doc(db, 'workRecords', workRecordId), {
-    projectId,
+  opsBatch.set(doc(db, 'attendance', lockedCarpenterAttId), {
+    projectId: projectPrimaryId,
     projectName: 'CodeRED Horizon Tower — Block B',
-    assignmentId,
-    builderId: builderUid,
+    assignmentId: carpenterAssignmentId,
+    builderId: params.uid,
     contractorId: params.uid,
-    workerId: workerUid,
-    workerName: params.role === 'worker' ? clamp(params.displayName, 100) : 'Ramesh Kumar Yadav',
+    workerId: params.uid,
+    workerName: 'Imran Ansari',
+    dateKey: yesterdayKey,
+    shiftType: 'Overtime',
+    wageEarnedInr: 1320,
+    status: 'Marked',
+    workerAcknowledged: true,
+    otpVerified: false,
+    otpAttestationHash: '',
+    gpsCoords: '12.9698, 77.7500',
+    evidenceSource: 'Contractor',
+    locked: false,
+    recordedByUid: params.uid,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  opsBatch.set(doc(db, 'attendance', lockedDihadiAttId), {
+    projectId: projectSecondaryId,
+    projectName: 'Metro Depot Phase II — Pier Yard',
+    assignmentId: dihadiAssignmentId,
+    builderId: params.uid,
+    contractorId: params.uid,
+    workerId: params.uid,
+    workerName: 'Sunil Paswan',
+    dateKey: yesterdayKey,
+    shiftType: 'Full Day',
+    wageEarnedInr: 650,
+    status: 'Marked',
+    workerAcknowledged: true,
+    otpVerified: false,
+    otpAttestationHash: '',
+    gpsCoords: '13.0358, 77.5970',
+    evidenceSource: 'Worker',
+    locked: false,
+    recordedByUid: params.uid,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  opsBatch.set(doc(db, 'attendance', todaySkilledAttId), {
+    projectId: projectPrimaryId,
+    projectName: 'CodeRED Horizon Tower — Block B',
+    assignmentId: skilledAssignmentId,
+    builderId: params.uid,
+    contractorId: params.uid,
+    workerId: params.uid,
+    workerName: 'Ramesh Kumar Yadav',
+    dateKey: todayKey,
+    shiftType: 'Full Day',
+    wageEarnedInr: 950,
+    status: 'Marked',
+    workerAcknowledged: false,
+    otpVerified: false,
+    otpAttestationHash: '',
+    gpsCoords: '12.9698, 77.7500',
+    evidenceSource: 'Contractor',
+    locked: false,
+    recordedByUid: params.uid,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  opsBatch.set(doc(db, 'attendance', todayDihadiAttId), {
+    projectId: projectSecondaryId,
+    projectName: 'Metro Depot Phase II — Pier Yard',
+    assignmentId: dihadiAssignmentId,
+    builderId: params.uid,
+    contractorId: params.uid,
+    workerId: params.uid,
+    workerName: 'Sunil Paswan',
+    dateKey: todayKey,
+    shiftType: 'Full Day',
+    wageEarnedInr: 650,
+    status: 'Marked',
+    workerAcknowledged: true,
+    otpVerified: false,
+    otpAttestationHash: '',
+    gpsCoords: '13.0358, 77.5970',
+    evidenceSource: 'Worker',
+    locked: false,
+    recordedByUid: params.uid,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  opsBatch.set(doc(db, 'workRecords', skilledWorkRecordId), {
+    projectId: projectPrimaryId,
+    projectName: 'CodeRED Horizon Tower — Block B',
+    assignmentId: skilledAssignmentId,
+    builderId: params.uid,
+    contractorId: params.uid,
+    workerId: params.uid,
+    workerName: 'Ramesh Kumar Yadav',
     taskTitle: 'Level 6 Column Rebar Tying & Stirrup Alignment',
     workSummary: 'Completed 14 structural columns along Grid C4-C10 with cover block checks.',
-    dateKey,
-    agreedWageInr: 850,
+    dateKey: todayKey,
+    agreedWageInr: 950,
     builderReviewStatus: 'Pending',
     workerAcknowledged: true,
     otpVerified: false,
@@ -1339,9 +1886,151 @@ export async function bootstrapConnectedSiteWorkspace(params: {
     updatedAt: ts,
   });
 
+  opsBatch.set(doc(db, 'workRecords', dihadiWorkRecordId), {
+    projectId: projectSecondaryId,
+    projectName: 'Metro Depot Phase II — Pier Yard',
+    assignmentId: dihadiAssignmentId,
+    builderId: params.uid,
+    contractorId: params.uid,
+    workerId: params.uid,
+    workerName: 'Sunil Paswan',
+    taskTitle: 'Pier Cap Aggregate Staging & Site Clearing (Dihadi)',
+    workSummary: 'Completed full-day material staging at Pier P-18 with zero-profile daily check-in.',
+    dateKey: yesterdayKey,
+    agreedWageInr: 650,
+    builderReviewStatus: 'Pending',
+    workerAcknowledged: true,
+    otpVerified: false,
+    discrepancyNote: '',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  opsBatch.set(doc(db, 'payments', skilledPaymentId), {
+    internalPaymentId: skilledPaymentId,
+    workerId: params.uid,
+    workerName: 'Ramesh Kumar Yadav',
+    contractorId: params.uid,
+    contractorName: contractorDisplay,
+    builderId: params.uid,
+    projectId: projectPrimaryId,
+    projectName: 'CodeRED Horizon Tower — Block B',
+    workRecordId: skilledWorkRecordId,
+    amountInr: 950,
+    currency: 'INR',
+    status: 'Pending',
+    routeMode: 'demo_simulated_settlement',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  opsBatch.set(doc(db, 'payments', dihadiPaymentId), {
+    internalPaymentId: dihadiPaymentId,
+    workerId: params.uid,
+    workerName: 'Sunil Paswan',
+    contractorId: params.uid,
+    contractorName: 'Naidu Site Logistics',
+    builderId: params.uid,
+    projectId: projectSecondaryId,
+    projectName: 'Metro Depot Phase II — Pier Yard',
+    workRecordId: dihadiWorkRecordId,
+    amountInr: 650,
+    currency: 'INR',
+    status: 'Pending',
+    routeMode: 'demo_simulated_settlement',
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  opsBatch.set(doc(db, 'paymentEvents', skilledPaymentEventId), {
+    paymentId: skilledPaymentId,
+    workerId: params.uid,
+    contractorId: params.uid,
+    builderId: params.uid,
+    actorUid: params.uid,
+    eventType: 'DEMO_WAGE_LOCKED_PAYOUT_QUEUED',
+    statusAfter: 'Pending',
+    details: 'Queued ₹950 locked shift wage for Ramesh Kumar Yadav (Skilled · Demo Workspace).',
+    createdAt: ts,
+  });
+
+  opsBatch.set(doc(db, 'paymentEvents', dihadiPaymentEventId), {
+    paymentId: dihadiPaymentId,
+    workerId: params.uid,
+    contractorId: params.uid,
+    builderId: params.uid,
+    actorUid: params.uid,
+    eventType: 'DEMO_DIHADI_WAGE_QUEUED',
+    statusAfter: 'Pending',
+    details: 'Queued ₹650 locked daily dihadi wage for Sunil Paswan (Zero-Profile · Demo Workspace).',
+    createdAt: ts,
+  });
+
+  opsBatch.set(doc(db, 'disputes', skilledDisputeId), {
+    projectId: projectPrimaryId,
+    projectName: 'CodeRED Horizon Tower — Block B',
+    builderId: params.uid,
+    contractorId: params.uid,
+    workerId: params.uid,
+    raisedByUid: params.uid,
+    raisedByName: 'Ramesh Kumar Yadav',
+    category: 'Unpaid Wages',
+    title: 'Overtime 2-Hour Concrete Pour Difference',
+    description:
+      'Logged 2 extra hours during the Level 6 concrete pour with site supervisor present, but daily ledger only reflects base ₹950 shift without ₹300 overtime adjustment.',
+    disputedAmountInr: 300,
+    status: 'Open',
+    requiresHumanReview: true,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
+  opsBatch.set(doc(db, 'disputes', dihadiDisputeId), {
+    projectId: projectSecondaryId,
+    projectName: 'Metro Depot Phase II — Pier Yard',
+    builderId: params.uid,
+    contractorId: params.uid,
+    workerId: params.uid,
+    raisedByUid: params.uid,
+    raisedByName: 'Sunil Paswan',
+    category: 'Attendance Mismatch',
+    title: 'Morning Shift Check-In Marked Half Day Instead of Full Day',
+    description:
+      'Completed full day from 8:00 AM to 5:30 PM at Pier Yard P-18, requesting human review to confirm full ₹650 dihadi rate.',
+    disputedAmountInr: 325,
+    status: 'Open',
+    requiresHumanReview: true,
+    createdAt: ts,
+    updatedAt: ts,
+  });
+
   try {
-    await batch.commit();
+    await opsBatch.commit();
+    // Step 4: Permanently verify & lock yesterday's 3 shifts + approve yesterday's Dihadi work record
+    // obeying Firestore rules (create starts Marked/Pending, then Builder updates to Verified/Approved)
+    await Promise.all([
+      updateDoc(doc(db, 'attendance', lockedSkilledAttId), {
+        status: 'Verified',
+        locked: true,
+        updatedAt: serverTimestamp(),
+      }),
+      updateDoc(doc(db, 'attendance', lockedCarpenterAttId), {
+        status: 'Verified',
+        locked: true,
+        updatedAt: serverTimestamp(),
+      }),
+      updateDoc(doc(db, 'attendance', lockedDihadiAttId), {
+        status: 'Verified',
+        locked: true,
+        updatedAt: serverTimestamp(),
+      }),
+      updateDoc(doc(db, 'workRecords', dihadiWorkRecordId), {
+        builderReviewStatus: 'Approved',
+        discrepancyNote: '',
+        updatedAt: serverTimestamp(),
+      }),
+    ]);
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `projects/${projectId}`);
+    handleFirestoreError(err, OperationType.WRITE, `attendance/${lockedSkilledAttId}`);
   }
 }

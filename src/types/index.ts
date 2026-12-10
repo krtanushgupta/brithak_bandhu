@@ -2,6 +2,15 @@ import type { Timestamp } from 'firebase/firestore';
 
 export type AccountRole = 'builder' | 'contractor' | 'worker';
 
+export type DemoPersonaId = 'builder' | 'contractor' | 'skilled_worker' | 'dihadi_worker';
+
+export type FeedbackCategory =
+  | 'Wage Fairness'
+  | 'Site Safety'
+  | 'OTP & Check-In'
+  | 'Agnes AI Helpfulness'
+  | 'Contractor Coordination';
+
 export type VerificationStatus = 'Pending' | 'Under Review' | 'Verified' | 'Rejected';
 
 export type PaymentStatus =
@@ -60,6 +69,8 @@ export interface ContractorProfile {
   updatedAt?: Timestamp | null;
 }
 
+export type WorkerCategory = 'skilled' | 'profileless_dihadi';
+
 export interface WorkerProfile {
   id: string;
   userId: string;
@@ -68,6 +79,10 @@ export interface WorkerProfile {
   builderId: string;
   displayName: string;
   trade: string;
+  workerCategory?: WorkerCategory;
+  skills?: string[];
+  experienceYears?: number;
+  workProfileSummary?: string;
   dailyWageInr: number;
   verificationStatus: VerificationStatus;
   isOpenForAssignment: boolean;
@@ -296,8 +311,46 @@ export interface AgnesAuditLogRecord {
   createdAt?: Timestamp | null;
 }
 
+export interface AgnesConversationRecord {
+  id: string;
+  ownerUid: string;
+  role: AccountRole;
+  title: string;
+  lastMessagePreview: string;
+  messageCount: number;
+  archived: boolean;
+  createdAt?: Timestamp | null;
+  updatedAt?: Timestamp | null;
+}
+
+export interface AgnesConversationMessageRecord {
+  id: string;
+  conversationId: string;
+  ownerUid: string;
+  sender: 'user' | 'agnes';
+  text: string;
+  model?: string;
+  provider?: '' | 'agnes' | 'gemini' | 'freellmapi';
+  toolsUsed?: string[];
+  createdAt?: Timestamp | null;
+}
+
+export interface FeedbackEntryRecord {
+  id: string;
+  authorUid: string;
+  authorName: string;
+  authorRole: AccountRole;
+  authorPersona: DemoPersonaId;
+  projectId?: string;
+  projectName?: string;
+  category: FeedbackCategory;
+  rating: number;
+  comment: string;
+  createdAt?: Timestamp | null;
+}
+
 export interface SystemConfigStatus {
-  geminiConfigured: boolean;
+  agnesConfigured: boolean;
   razorpayConfigured: boolean;
   razorpayKeyId: string | null;
   razorpayMode: 'test' | 'live' | 'unconfigured';
@@ -305,8 +358,92 @@ export interface SystemConfigStatus {
   razorpayRouteEnabled: boolean;
   smsProviderConfigured?: boolean;
   twilioVerifyConfigured?: boolean;
+  demoPhoneAuthEnabled?: boolean;
+  cashConfirmationDelayMinutes?: number;
   devMockVerificationEnabled: boolean;
   environment: string;
+}
+
+export type CashPaymentStatus =
+  | 'AWAITING_WORKER_CONFIRMATION'
+  | 'CONFIRMED'
+  | 'DISPUTED'
+  | 'NO_RESPONSE';
+
+export type CashNotificationStatus = 'SCHEDULED' | 'SENDING' | 'SENT' | 'RETRY_PENDING' | 'FAILED';
+
+export type CashDisputeStatus = 'OPEN' | 'UNDER_INVESTIGATION' | 'RESOLVED';
+
+export interface WorkerCashOtpResponse {
+  ok: true;
+  otpId: string;
+  workerId: string;
+  workerName: string;
+  code: string;
+  status: 'ACTIVE';
+  createdAt: string;
+  expiresAt: string;
+  ttlSeconds: number;
+}
+
+export interface ActiveWorkerCashOtpMeta {
+  otpId: string;
+  workerId: string;
+  expiresAt: string;
+  attemptsUsed: number;
+  maxAttempts: number;
+  createdAt: string;
+}
+
+export interface CashPaymentNotificationDto {
+  id: string;
+  notificationType: string;
+  scheduledAt: string;
+  sentAt: string | null;
+  deliveryStatus: CashNotificationStatus;
+  twilioMessageSid: string | null;
+  retryCount: number;
+  maxRetries: number;
+  nextRetryAt: string | null;
+  lastError: string | null;
+}
+
+export interface CashPaymentTransactionDto {
+  id: string;
+  transactionReference: string;
+  builderId: string;
+  builderName: string;
+  workerId: string;
+  workerName: string;
+  maskedWorkerPhone: string;
+  siteId: string;
+  siteName: string;
+  amountInr: number;
+  paymentMethod: 'CASH';
+  status: CashPaymentStatus;
+  initiatedAt: string;
+  scheduledConfirmationAt: string;
+  responseDeadlineAt: string;
+  workerConfirmedAt: string | null;
+  workerResponse: 'RECEIVED' | 'NOT_RECEIVED' | null;
+  disputeReason: string | null;
+  disputeId: string | null;
+  disputeStatus: CashDisputeStatus | null;
+  createdAt: string;
+  updatedAt: string;
+  notification: CashPaymentNotificationDto | null;
+}
+
+export interface CashPaymentAuditLogDto {
+  id: string;
+  transactionId: string | null;
+  workerId: string | null;
+  builderId: string | null;
+  actorUid: string;
+  actorRole: string;
+  eventType: string;
+  details: Record<string, unknown>;
+  createdAt: string;
 }
 
 export interface AgnesModerationResult {

@@ -13,7 +13,7 @@ async function run() {
   // 1. Placeholder strings are rejected as unconfigured
   assert.equal(cleanEnvValue(''), '');
   assert.equal(cleanEnvValue('   '), '');
-  assert.equal(cleanEnvValue('MY_GEMINI_API_KEY'), '');
+  assert.equal(cleanEnvValue('MY_AGNES_API_KEY'), '');
   assert.equal(cleanEnvValue('YOUR_TWILIO_TOKEN'), '');
   assert.equal(cleanEnvValue('<REPLACE_ME>'), '');
   assert.equal(cleanEnvValue('  real-config-value  '), 'real-config-value');
@@ -31,7 +31,7 @@ async function run() {
       TWILIO_AUTH_TOKEN: 'TOKEN_SENTINEL_SECRET',
       TWILIO_VERIFY_SERVICE_SID: 'VA_TEST_SENTINEL',
       TWILIO_FROM_NUMBER: '+15550001111',
-      GEMINI_API_KEY: 'GEMINI_SENTINEL_SECRET',
+      AGNES_API_KEY: 'AGNES_SENTINEL_SECRET',
       RAZORPAY_ROUTE_ENABLED: 'false',
     },
     {},
@@ -41,7 +41,7 @@ async function run() {
   assert.equal(reportOptionalRazorpay.firebaseWeb.source, 'env');
   assert.equal(reportOptionalRazorpay.twilioVerify.configured, true);
   assert.equal(reportOptionalRazorpay.twilioSms.configured, true);
-  assert.equal(reportOptionalRazorpay.gemini.configured, true);
+  assert.equal(reportOptionalRazorpay.agnesAi.configured, true);
   assert.equal(reportOptionalRazorpay.razorpay.routeEnabled, false);
   assert.equal(reportOptionalRazorpay.razorpay.optional, true);
   assert.deepEqual(reportOptionalRazorpay.razorpay.requiredMissingVars, []);
@@ -75,7 +75,7 @@ async function run() {
     TWILIO_AUTH_TOKEN: 'SECRET_TWILIO_AUTH_9911',
     TWILIO_VERIFY_SERVICE_SID: 'SECRET_VERIFY_SID_9911',
     TWILIO_FROM_NUMBER: '+15559911000',
-    GEMINI_API_KEY: 'SECRET_GEMINI_KEY_9911',
+    AGNES_API_KEY: 'SECRET_AGNES_KEY_9911',
     RAZORPAY_KEY_ID: 'SECRET_RZP_ID_9911',
     RAZORPAY_KEY_SECRET: 'SECRET_RZP_KEY_9911',
     RAZORPAY_WEBHOOK_SECRET: 'SECRET_RZP_WEBHOOK_9911',
@@ -127,6 +127,22 @@ async function run() {
     false,
     '.env.example must not contain fake credential placeholders',
   );
+  assert.equal(
+    /FREELLMAPI_/i.test(envExample),
+    false,
+    '.env.example must not include unused FREELLMAPI_* vars',
+  );
+  assert.equal(
+    /RAZORPAY_/i.test(envExample),
+    false,
+    '.env.example must not prompt for unused optional RAZORPAY_* vars',
+  );
+  assert.equal(
+    /GEMINI_API_KEY=/i.test(envExample),
+    false,
+    '.env.example must not prompt for GEMINI_API_KEY after switching to official Agnes AI API',
+  );
+  assert.equal(envExample.includes('AGNES_API_KEY='), true);
   assert.equal(envExample.includes('VITE_FIREBASE_API_KEY='), true);
   assert.equal(envExample.includes('VITE_FIREBASE_AUTH_DOMAIN='), true);
   assert.equal(envExample.includes('VITE_FIREBASE_PROJECT_ID='), true);
@@ -135,8 +151,7 @@ async function run() {
   assert.equal(envExample.includes('TWILIO_ACCOUNT_SID='), true);
   assert.equal(envExample.includes('TWILIO_AUTH_TOKEN='), true);
   assert.equal(envExample.includes('TWILIO_VERIFY_SERVICE_SID='), true);
-  assert.equal(envExample.includes('RAZORPAY_ROUTE_ENABLED=false'), true);
-  console.log('✓ Test 6: .env.example accurately lists required/optional variables with zero Supabase or fake keys');
+  console.log('✓ Test 6: .env.example lists only active MVP variables (zero Supabase, FreeLLMAPI, Razorpay, or fake keys)');
 
   console.log('\nAll 6 environment & startup configuration tests PASSED.');
 }

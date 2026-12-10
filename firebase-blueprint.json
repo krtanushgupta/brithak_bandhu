@@ -66,7 +66,7 @@
     },
     "WorkerProfile": {
       "title": "WorkerProfile",
-      "description": "Non-PII worker profile for site roster, wage rate, and verification status.",
+      "description": "Non-PII worker profile for site roster, skills/experience (for skilled workers), wage rate, and verification status.",
       "type": "object",
       "properties": {
         "userId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -75,6 +75,10 @@
         "builderId": { "type": "string", "maxLength": 128 },
         "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
         "trade": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "workerCategory": { "type": "string", "enum": ["skilled", "profileless_dihadi"] },
+        "skills": { "type": "array" },
+        "experienceYears": { "type": "number" },
+        "workProfileSummary": { "type": "string", "maxLength": 300 },
         "dailyWageInr": { "type": "number" },
         "verificationStatus": { "type": "string", "enum": ["Pending", "Under Review", "Verified", "Rejected"] },
         "isOpenForAssignment": { "type": "boolean" },
@@ -355,6 +359,56 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["actorUid", "actionType", "summary", "requiresHumanReview", "createdAt"]
+    },
+    "AgnesConversation": {
+      "title": "AgnesConversation",
+      "description": "Owner-scoped Agnes AI conversation thread metadata.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["builder", "contractor", "worker"] },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "lastMessagePreview": { "type": "string", "maxLength": 240 },
+        "messageCount": { "type": "integer" },
+        "archived": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "role", "title", "lastMessagePreview", "messageCount", "archived", "createdAt", "updatedAt"]
+    },
+    "AgnesConversationMessage": {
+      "title": "AgnesConversationMessage",
+      "description": "Immutable message belonging to an owner-scoped Agnes conversation.",
+      "type": "object",
+      "properties": {
+        "conversationId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sender": { "type": "string", "enum": ["user", "agnes"] },
+        "text": { "type": "string", "minLength": 1, "maxLength": 8000 },
+        "model": { "type": "string", "maxLength": 80 },
+        "provider": { "type": "string", "enum": ["", "agnes", "gemini", "freellmapi"] },
+        "toolsUsed": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["conversationId", "ownerUid", "sender", "text", "createdAt"]
+    },
+    "FeedbackEntry": {
+      "title": "FeedbackEntry",
+      "description": "Immutable owner-scoped site and Agnes feedback rating entry driving live rating analytics and mascot mood.",
+      "type": "object",
+      "properties": {
+        "authorUid": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "authorRole": { "type": "string", "enum": ["builder", "contractor", "worker"] },
+        "authorPersona": { "type": "string", "enum": ["builder", "contractor", "skilled_worker", "dihadi_worker"] },
+        "projectId": { "type": "string", "maxLength": 128 },
+        "projectName": { "type": "string", "maxLength": 140 },
+        "category": { "type": "string", "enum": ["Wage Fairness", "Site Safety", "OTP & Check-In", "Agnes AI Helpfulness", "Contractor Coordination"] },
+        "rating": { "type": "integer" },
+        "comment": { "type": "string", "minLength": 5, "maxLength": 600 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorUid", "authorName", "authorRole", "authorPersona", "category", "rating", "comment", "createdAt"]
     }
   },
   "firestore": {
@@ -429,6 +483,18 @@
     "/agnesAuditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AgnesAuditLog" },
       "description": "Append-only audit logs of Agnes oversight actions."
+    },
+    "/agnesConversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/AgnesConversation" },
+      "description": "Owner-isolated Agnes AI conversation threads."
+    },
+    "/agnesConversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/AgnesConversationMessage" },
+      "description": "Append-only message transcript inside an owner-isolated Agnes conversation."
+    },
+    "/feedbackEntries/{feedbackId}": {
+      "schema": { "$ref": "#/entities/FeedbackEntry" },
+      "description": "Append-only site and Agnes AI feedback ratings for sentiment analytics and mascot mood."
     }
   }
 }

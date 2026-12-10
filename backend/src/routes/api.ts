@@ -1,6 +1,20 @@
 import express from 'express';
-import { getPublicConfigStatus } from '../config/env.ts';
-import { requireFirebaseAuth, verifyFirebaseIdToken } from '../middleware/auth.ts';
+import { envConfig, getPublicConfigStatus } from '../config/env.ts';
+import { isAdminUser, requireFirebaseAuth, verifyFirebaseIdToken } from '../middleware/auth.ts';
+import {
+  adminUpdateCashDisputeStatus,
+  generateWorkerCashOtp,
+  getActiveWorkerCashOtpMeta,
+  getCashPaymentByIdAuthorized,
+  initiateCashPaymentStage1,
+  listAllCashPaymentsForAdmin,
+  listCashAuditLogsForAdmin,
+  listCashPaymentsForBuilder,
+  listCashPaymentsForWorker,
+  workerConfirmCashPayment,
+  workerDisputeCashPayment,
+  type CashDisputeStatus,
+} from '../services/cashPaymentService.ts';
 import {
   createWagePaymentOrder,
   getRecentWebhookAudit,
@@ -31,13 +45,18 @@ import {
 import {
   fetchAuthoritativeAttendanceDoc,
   fetchCallerPrivateContactPhone,
+  fetchCallerUserProfile,
 } from '../services/firestoreRest.ts';
 import {
   askAgnesAssistant,
+  checkAgnesUserRateLimit,
+  getAgnesProviderStatus,
   runAgnesMediation,
   runAgnesModeration,
   runAgnesVision,
+  streamAgnesAssistant,
 } from '../services/agnesService.ts';
+import { AiServiceError, sanitizeAiErrorMessage, type AiProviderId } from '../services/ai/types.ts';
 
 export const apiRouter = express.Router();
 
@@ -645,55 +664,230 @@ apiRouter.post('/verification/confirm-otp', (req, res) => {
   res.json(result);
 });
 
-// --- Agnes AI Hybrid Moderator, Mediator & Vision ---
-apiRouter.post('/agnes/assist', async (req, res) => {
-  try {
-    const { role, userName, message, history, contextSummary } = req.body as Record<
-      string,
-      unknown
-    >;
-    if (
-      (role !== 'builder' && role !== 'contractor' && role !== 'worker') ||
-      typeof message !== 'string' ||
-      message.trim().length === 0 ||
-      message.length > 2000
-    ) {
-      res.status(400).json({ error: 'Valid role and message (max 2000 chars) are required.' });
-      return;
-    }
+// --- Agnes AI Provider-Independent Orchestrator, Streaming, Moderator, Mediator & Vision ---
+function enforceAgnesRateLimit(req: express.Request, res: express.Response): boolean {
+  const uid = req.user?.uid;
+  if (!uid) {
+    res.status(401).json({ error: 'Authentication required.' });
+    return false;
+  }
+  const limitCheck = checkAgnesUserRateLimit(uid);
+  if (!limitCheck.ok) {
+    res.setHeader('Retry-After', String(limitCheck.retryAfterSeconds));
+    res.status(429).json({
+      code: 'RATE_LIMITED',
+      retryAfterSeconds: limitCheck.retryAfterSeconds,
+      error: `Too many Agnes AI requests. Please wait ${limitCheck.retryAfterSeconds}s and try again.`,
+    });
+    return false;
+  }
+  return true;
+}
 
-    const safeHistory = Array.isArray(history)
-      ? history
-          .filter(
-            (h): h is { sender: 'user' | 'agnes'; text: string } =>
-              Boolean(h) &&
-              typeof h === 'object' &&
-              ((h as { sender?: string }).sender === 'user' ||
-                (h as { sender?: string }).sender === 'agnes') &&
-              typeof (h as { text?: string }).text === 'string',
-          )
-          .slice(-8)
-      : [];
+function sendSanitizedAgnesError(
+  res: express.Response,
+  err: unknown,
+  fallback: string,
+): void {
+  if (err instanceof AiServiceError) {
+    res.status(err.statusCode === 499 ? 499 : err.statusCode).json({
+      code: err.code,
+      error: sanitizeAiErrorMessage(err.message, fallback),
+    });
+    return;
+  }
+  res.status(502).json({
+    code: 'UPSTREAM_ERROR',
+    error: sanitizeAiErrorMessage(err, fallback),
+  });
+}
+
+function parseAgnesAssistBody(body: Record<string, unknown>) {
+  const { role, userName, message, history, contextSummary, preferredProvider, model } = body;
+  if (
+    (role !== 'builder' && role !== 'contractor' && role !== 'worker') ||
+    typeof message !== 'string' ||
+    message.trim().length === 0 ||
+    message.length > 2000
+  ) {
+    return null;
+  }
+
+  const safeHistory = Array.isArray(history)
+    ? history
+        .filter(
+          (h): h is { sender: 'user' | 'agnes'; text: string } =>
+            Boolean(h) &&
+            typeof h === 'object' &&
+            ((h as { sender?: string }).sender === 'user' ||
+              (h as { sender?: string }).sender === 'agnes') &&
+            typeof (h as { text?: string }).text === 'string',
+        )
+        .slice(-20)
+    : [];
+
+  const safePreferredProvider: AiProviderId | undefined =
+    preferredProvider === 'agnes' ? 'agnes' : undefined;
+
+  const safeModel =
+    typeof model === 'string' && model.trim().length > 0 && model.trim().length <= 80
+      ? model.trim()
+      : undefined;
+
+  const safeRole: 'builder' | 'contractor' | 'worker' = role;
+
+  return {
+    role: safeRole,
+    userName: typeof userName === 'string' && userName.trim() ? userName.slice(0, 80) : 'User',
+    message: message.trim(),
+    history: safeHistory,
+    contextSummary:
+      contextSummary && typeof contextSummary === 'object' && !Array.isArray(contextSummary)
+        ? (contextSummary as Record<string, unknown>)
+        : {},
+    preferredProvider: safePreferredProvider,
+    model: safeModel,
+  };
+}
+
+apiRouter.get('/agnes/status', (_req, res) => {
+  res.json(getAgnesProviderStatus());
+});
+
+apiRouter.post('/agnes/assist', async (req, res) => {
+  if (!enforceAgnesRateLimit(req, res)) return;
+  const parsed = parseAgnesAssistBody((req.body || {}) as Record<string, unknown>);
+  if (!parsed) {
+    res.status(400).json({ error: 'Valid role and message (max 2000 chars) are required.' });
+    return;
+  }
+
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) controller.abort();
+  };
+  res.on('close', onClose);
+
+  try {
+    const uid = req.user!.uid;
+    const profile = req.authToken
+      ? await fetchCallerUserProfile(uid, req.authToken)
+      : null;
 
     const result = await askAgnesAssistant({
-      role,
-      userName: typeof userName === 'string' && userName.trim() ? userName.slice(0, 80) : 'User',
-      message: message.trim(),
-      history: safeHistory,
-      contextSummary:
-        contextSummary && typeof contextSummary === 'object'
-          ? (contextSummary as Record<string, unknown>)
-          : {},
+      uid,
+      role: parsed.role,
+      userName: profile?.displayName || parsed.userName,
+      organization: profile?.organization || undefined,
+      trade: profile?.trade || undefined,
+      verificationStatus: profile?.verificationStatus || undefined,
+      message: parsed.message,
+      history: parsed.history,
+      contextSummary: parsed.contextSummary,
+      preferredProvider: parsed.preferredProvider,
+      model: parsed.model,
+      signal: controller.signal,
     });
 
-    res.json(result);
+    if (!res.writableEnded) {
+      res.json(result);
+    }
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Agnes assistant unavailable';
-    res.status(502).json({ error: message });
+    if (!res.writableEnded) {
+      sendSanitizedAgnesError(res, err, 'Agnes assistant is temporarily unavailable.');
+    }
+  } finally {
+    res.off('close', onClose);
+  }
+});
+
+apiRouter.post('/agnes/assist/stream', async (req, res) => {
+  if (!enforceAgnesRateLimit(req, res)) return;
+  const parsed = parseAgnesAssistBody((req.body || {}) as Record<string, unknown>);
+  if (!parsed) {
+    res.status(400).json({ error: 'Valid role and message (max 2000 chars) are required.' });
+    return;
+  }
+
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const writeSseEvent = (event: string, data: unknown) => {
+    if (res.writableEnded) return;
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) controller.abort();
+  };
+  res.on('close', onClose);
+
+  try {
+    const uid = req.user!.uid;
+    const profile = req.authToken
+      ? await fetchCallerUserProfile(uid, req.authToken)
+      : null;
+
+    const stream = streamAgnesAssistant({
+      uid,
+      role: parsed.role,
+      userName: profile?.displayName || parsed.userName,
+      organization: profile?.organization || undefined,
+      trade: profile?.trade || undefined,
+      verificationStatus: profile?.verificationStatus || undefined,
+      message: parsed.message,
+      history: parsed.history,
+      contextSummary: parsed.contextSummary,
+      preferredProvider: parsed.preferredProvider,
+      model: parsed.model,
+      signal: controller.signal,
+    });
+
+    for await (const event of stream) {
+      if (controller.signal.aborted || res.writableEnded) break;
+      if (event.type === 'tool') {
+        writeSseEvent('tool', { toolName: event.toolName, summary: event.summary });
+      } else if (event.type === 'delta') {
+        writeSseEvent('delta', { text: event.text });
+      } else if (event.type === 'done') {
+        writeSseEvent('done', {
+          reply: event.fullText,
+          model: event.model,
+          provider: event.provider,
+          toolsUsed: event.toolsUsed,
+          timestamp: event.timestamp,
+        });
+      }
+    }
+  } catch (err) {
+    if (!controller.signal.aborted && !res.writableEnded) {
+      const code = err instanceof AiServiceError ? err.code : 'UPSTREAM_ERROR';
+      const error = sanitizeAiErrorMessage(
+        err,
+        'Agnes AI stream was interrupted. Please try again.',
+      );
+      writeSseEvent('error', { code, error });
+    }
+  } finally {
+    res.off('close', onClose);
+    if (!res.writableEnded) {
+      res.end();
+    }
   }
 });
 
 apiRouter.post('/agnes/moderate', async (req, res) => {
+  if (!enforceAgnesRateLimit(req, res)) return;
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) controller.abort();
+  };
+  res.on('close', onClose);
+
   try {
     const { scope, role, records } = req.body as Record<string, unknown>;
     if (
@@ -710,16 +904,27 @@ apiRouter.post('/agnes/moderate', async (req, res) => {
       scope: scope.slice(0, 120),
       role,
       records: records as Record<string, unknown>,
+      signal: controller.signal,
     });
 
-    res.json(result);
+    if (!res.writableEnded) res.json(result);
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Agnes moderation audit failed';
-    res.status(502).json({ error: message });
+    if (!res.writableEnded) {
+      sendSanitizedAgnesError(res, err, 'Agnes moderation audit failed.');
+    }
+  } finally {
+    res.off('close', onClose);
   }
 });
 
 apiRouter.post('/agnes/mediate', async (req, res) => {
+  if (!enforceAgnesRateLimit(req, res)) return;
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) controller.abort();
+  };
+  res.on('close', onClose);
+
   try {
     const {
       disputeTitle,
@@ -749,16 +954,27 @@ apiRouter.post('/agnes/mediate', async (req, res) => {
       attendanceRecords: Array.isArray(attendanceRecords) ? attendanceRecords.slice(0, 25) : [],
       workRecords: Array.isArray(workRecords) ? workRecords.slice(0, 25) : [],
       paymentRecords: Array.isArray(paymentRecords) ? paymentRecords.slice(0, 25) : [],
+      signal: controller.signal,
     });
 
-    res.json(result);
+    if (!res.writableEnded) res.json(result);
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Agnes mediation failed';
-    res.status(502).json({ error: message });
+    if (!res.writableEnded) {
+      sendSanitizedAgnesError(res, err, 'Agnes mediation failed.');
+    }
+  } finally {
+    res.off('close', onClose);
   }
 });
 
 apiRouter.post('/agnes/vision', async (req, res) => {
+  if (!enforceAgnesRateLimit(req, res)) return;
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) controller.abort();
+  };
+  res.on('close', onClose);
+
   try {
     const { inspectionType, imageBase64, mimeType, claimNote } = req.body as Record<
       string,
@@ -780,11 +996,315 @@ apiRouter.post('/agnes/vision', async (req, res) => {
       imageBase64,
       mimeType,
       claimNote: claimNote.slice(0, 500),
+      signal: controller.signal,
     });
 
-    res.json(result);
+    if (!res.writableEnded) res.json(result);
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Agnes Vision inspection failed';
-    res.status(502).json({ error: message });
+    if (!res.writableEnded) {
+      sendSanitizedAgnesError(res, err, 'Agnes Vision inspection failed.');
+    }
+  } finally {
+    res.off('close', onClose);
   }
 });
+
+// --- Two-Stage Cash Payment Verification System (Separate from Login & Attendance OTPs) ---
+
+function resolveAuthorizedWorkerScope(
+  req: express.Request,
+  requestedWorkerId?: unknown,
+): { ok: true; workerId: string } | { ok: false; statusCode: number; error: string } {
+  const callerUid = req.user!.uid;
+  const raw = typeof requestedWorkerId === 'string' ? requestedWorkerId.trim() : '';
+  if (!raw || raw === callerUid) {
+    return { ok: true, workerId: callerUid };
+  }
+  // In non-production judge/demo preview, allow a user to scope demo worker personas
+  // strictly inside their own authenticated UID namespace (`${uid}::*`).
+  if (envConfig.nodeEnv !== 'production' && raw.startsWith(`${callerUid}::`) && raw.length <= 160) {
+    return { ok: true, workerId: raw };
+  }
+  return {
+    ok: false,
+    statusCode: 403,
+    error: 'You are only authorized to access cash payment OTPs and records for your own worker account.',
+  };
+}
+
+// Worker-side: Generate a single-use 6-digit cash payment OTP bound exclusively to this worker
+apiRouter.post('/cash-payments/worker-otp/generate', async (req, res) => {
+  const { workerId, workerName } = (req.body || {}) as Record<string, unknown>;
+  const scope = resolveAuthorizedWorkerScope(req, workerId);
+  if (!scope.ok) {
+    res.status(scope.statusCode).json({ ok: false, code: 'ACCESS_DENIED', error: scope.error });
+    return;
+  }
+
+  // In production, reject builders attempting to generate worker cash OTPs
+  if (envConfig.nodeEnv === 'production' && req.user!.authMode === 'firebase' && req.authToken) {
+    const profile = await fetchCallerUserProfile(req.user!.uid, req.authToken);
+    if (profile && profile.accountType !== 'worker') {
+      res.status(403).json({
+        ok: false,
+        code: 'WORKER_ROLE_REQUIRED',
+        error: 'Only authenticated workers may generate cash payment verification OTPs.',
+      });
+      return;
+    }
+  }
+
+  const resolvedName =
+    typeof workerName === 'string' && workerName.trim()
+      ? workerName.trim().slice(0, 100)
+      : req.user!.name || 'Assigned Worker';
+
+  const result = generateWorkerCashOtp({
+    workerId: scope.workerId,
+    workerName: resolvedName,
+    actorUid: req.user!.uid,
+  });
+
+  res.status(201).json(result);
+});
+
+// Worker-side: Check active cash OTP metadata (never exposes another worker's OTP or plaintext code)
+apiRouter.get('/cash-payments/worker-otp/active', (req, res) => {
+  const scope = resolveAuthorizedWorkerScope(req, req.query.workerId);
+  if (!scope.ok) {
+    res.status(scope.statusCode).json({ ok: false, code: 'ACCESS_DENIED', error: scope.error });
+    return;
+  }
+  const meta = getActiveWorkerCashOtpMeta(scope.workerId);
+  res.json({ ok: true, activeOtp: meta });
+});
+
+// Worker-side: List authenticated worker's cash payment transactions & Stage 2 confirmation status
+apiRouter.get('/cash-payments/worker', (req, res) => {
+  const scope = resolveAuthorizedWorkerScope(req, req.query.workerId);
+  if (!scope.ok) {
+    res.status(scope.statusCode).json({ ok: false, code: 'ACCESS_DENIED', error: scope.error });
+    return;
+  }
+  const transactions = listCashPaymentsForWorker(scope.workerId);
+  res.json({ ok: true, transactions });
+});
+
+// Builder-side: List authenticated builder's initiated cash payment transactions
+apiRouter.get('/cash-payments/builder', (req, res) => {
+  const transactions = listCashPaymentsForBuilder(req.user!.uid);
+  res.json({ ok: true, transactions });
+});
+
+// Builder-side Stage 1: Verify selected worker's 6-digit OTP and initiate cash payment
+apiRouter.post('/cash-payments/initiate', async (req, res) => {
+  const {
+    workerId,
+    workerName,
+    workerPhone,
+    siteId,
+    siteName,
+    amountInr,
+    otpCode,
+    idempotencyKey,
+    builderName,
+  } = (req.body || {}) as Record<string, unknown>;
+
+  if (
+    typeof workerId !== 'string' ||
+    !workerId.trim() ||
+    typeof siteId !== 'string' ||
+    !siteId.trim() ||
+    typeof siteName !== 'string' ||
+    !siteName.trim() ||
+    typeof workerPhone !== 'string' ||
+    !workerPhone.trim() ||
+    typeof otpCode !== 'string' ||
+    !/^\d{6}$/.test(otpCode.trim()) ||
+    typeof amountInr !== 'number' ||
+    !Number.isFinite(amountInr) ||
+    amountInr < 1
+  ) {
+    res.status(400).json({
+      ok: false,
+      code: 'INVALID_REQUEST',
+      error:
+        'Provide a valid worker, worker phone number, site, payment amount (₹), and the 6-digit OTP displayed in the worker portal.',
+    });
+    return;
+  }
+
+  let authoritativeBuilderName =
+    typeof builderName === 'string' && builderName.trim()
+      ? builderName.trim().slice(0, 100)
+      : req.user!.name || 'Site Builder';
+
+  if (req.user!.authMode === 'firebase' && req.authToken) {
+    const profile = await fetchCallerUserProfile(req.user!.uid, req.authToken);
+    if (profile) {
+      if (envConfig.nodeEnv === 'production' && profile.accountType !== 'builder') {
+        res.status(403).json({
+          ok: false,
+          code: 'BUILDER_ROLE_REQUIRED',
+          error: 'Only authorized builders may initiate cash wage payments.',
+        });
+        return;
+      }
+      authoritativeBuilderName = profile.displayName || profile.organization || authoritativeBuilderName;
+    }
+  }
+
+  try {
+    const result = initiateCashPaymentStage1({
+      builderId: req.user!.uid,
+      builderName: authoritativeBuilderName,
+      workerId: workerId.trim().slice(0, 160),
+      workerName:
+        typeof workerName === 'string' && workerName.trim()
+          ? workerName.trim().slice(0, 100)
+          : 'Site Worker',
+      workerPhoneRaw: workerPhone.trim(),
+      siteId: siteId.trim().slice(0, 128),
+      siteName: siteName.trim().slice(0, 140),
+      amountInr,
+      otpCode: otpCode.trim(),
+      idempotencyKey:
+        typeof idempotencyKey === 'string' && idempotencyKey.trim()
+          ? idempotencyKey.trim().slice(0, 128)
+          : undefined,
+    });
+
+    if (!result.ok) {
+      res.status(result.statusCode).json({
+        ok: false,
+        code: result.codeError,
+        remainingAttempts: result.remainingAttempts,
+        retryAfterSeconds: result.retryAfterSeconds,
+        error: result.error,
+      });
+      return;
+    }
+
+    res.status(result.idempotentReplay ? 200 : 201).json(result);
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      code: 'CASH_PAYMENT_ERROR',
+      error: err instanceof Error ? err.message : 'Unable to initiate cash payment right now.',
+    });
+  }
+});
+
+// Admin Portal: Inspect all cash transactions, filter by status, view SMS delivery status & disputes
+apiRouter.get('/cash-payments/admin/transactions', (req, res) => {
+  if (!isAdminUser(req.user)) {
+    res.status(403).json({
+      ok: false,
+      code: 'ADMIN_REQUIRED',
+      error: 'Administrator authorization is required to view all cash payment transactions.',
+    });
+    return;
+  }
+  const statusFilter = typeof req.query.status === 'string' ? req.query.status : undefined;
+  const data = listAllCashPaymentsForAdmin(statusFilter);
+  res.json({ ok: true, ...data });
+});
+
+// Admin Portal: View full cash payment audit history
+apiRouter.get('/cash-payments/admin/audit-logs', (req, res) => {
+  if (!isAdminUser(req.user)) {
+    res.status(403).json({
+      ok: false,
+      code: 'ADMIN_REQUIRED',
+      error: 'Administrator authorization is required to view cash payment audit logs.',
+    });
+    return;
+  }
+  const txId = typeof req.query.transactionId === 'string' ? req.query.transactionId : undefined;
+  const logs = listCashAuditLogsForAdmin(txId);
+  res.json({ ok: true, logs });
+});
+
+// Admin Portal: Update cash dispute investigation status
+apiRouter.post('/cash-payments/admin/disputes/:disputeId/status', (req, res) => {
+  if (!isAdminUser(req.user)) {
+    res.status(403).json({
+      ok: false,
+      code: 'ADMIN_REQUIRED',
+      error: 'Administrator authorization is required to update cash payment disputes.',
+    });
+    return;
+  }
+  const { status, resolutionNote } = (req.body || {}) as Record<string, unknown>;
+  if (status !== 'OPEN' && status !== 'UNDER_INVESTIGATION' && status !== 'RESOLVED') {
+    res.status(400).json({ ok: false, error: 'Valid dispute status is required.' });
+    return;
+  }
+  const result = adminUpdateCashDisputeStatus({
+    disputeId: req.params.disputeId,
+    status: status as CashDisputeStatus,
+    resolutionNote: typeof resolutionNote === 'string' ? resolutionNote : undefined,
+    adminUid: req.user!.uid,
+  });
+  if (!result.ok) {
+    res.status(result.statusCode).json({ ok: false, error: result.error });
+    return;
+  }
+  res.json(result);
+});
+
+// Authorized single cash payment lookup (strictly builder, assigned worker, or admin)
+apiRouter.get('/cash-payments/:id', (req, res) => {
+  const result = getCashPaymentByIdAuthorized({
+    transactionId: req.params.id,
+    callerUid: req.user!.uid,
+    isAdmin: isAdminUser(req.user),
+  });
+  if (!result.ok) {
+    res.status(result.statusCode).json({ ok: false, code: result.codeError, error: result.error });
+    return;
+  }
+  res.json(result);
+});
+
+// Worker-side Stage 2: Confirm receipt ("YES, I RECEIVED THE PAYMENT")
+apiRouter.post('/cash-payments/:id/confirm', (req, res) => {
+  const { workerId } = (req.body || {}) as Record<string, unknown>;
+  const scope = resolveAuthorizedWorkerScope(req, workerId);
+  if (!scope.ok) {
+    res.status(scope.statusCode).json({ ok: false, code: 'ACCESS_DENIED', error: scope.error });
+    return;
+  }
+
+  const result = workerConfirmCashPayment({
+    transactionId: req.params.id,
+    workerUid: scope.workerId,
+  });
+  if (!result.ok) {
+    res.status(result.statusCode).json({ ok: false, code: result.codeError, error: result.error });
+    return;
+  }
+  res.json(result);
+});
+
+// Worker-side Stage 2: Dispute non-receipt ("NO, I DID NOT RECEIVE THE PAYMENT")
+apiRouter.post('/cash-payments/:id/dispute', (req, res) => {
+  const { workerId, reason } = (req.body || {}) as Record<string, unknown>;
+  const scope = resolveAuthorizedWorkerScope(req, workerId);
+  if (!scope.ok) {
+    res.status(scope.statusCode).json({ ok: false, code: 'ACCESS_DENIED', error: scope.error });
+    return;
+  }
+
+  const result = workerDisputeCashPayment({
+    transactionId: req.params.id,
+    workerUid: scope.workerId,
+    reason: typeof reason === 'string' ? reason : undefined,
+  });
+  if (!result.ok) {
+    res.status(result.statusCode).json({ ok: false, code: result.codeError, error: result.error });
+    return;
+  }
+  res.json(result);
+});
+

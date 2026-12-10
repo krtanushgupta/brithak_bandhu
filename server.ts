@@ -4,11 +4,16 @@ import { fileURLToPath } from 'node:url';
 import { createServer as createViteServer } from 'vite';
 import { envConfig, logStartupConfigCheck } from './backend/src/config/env.ts';
 import { apiRouter } from './backend/src/routes/api.ts';
+import {
+  startCashPaymentScheduler,
+  stopCashPaymentScheduler,
+} from './backend/src/services/cashPaymentService.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 async function startServer() {
   logStartupConfigCheck();
+  startCashPaymentScheduler();
 
   const app = express();
 
@@ -46,9 +51,16 @@ async function startServer() {
     });
   }
 
-  app.listen(envConfig.port, '0.0.0.0', () => {
+  const server = app.listen(envConfig.port, '0.0.0.0', () => {
     console.log(`Bhritak Bandhu server listening on http://0.0.0.0:${envConfig.port}`);
   });
+
+  const shutdown = () => {
+    stopCashPaymentScheduler();
+    server.close(() => process.exit(0));
+  };
+  process.once('SIGTERM', shutdown);
+  process.once('SIGINT', shutdown);
 }
 
 startServer().catch((err) => {

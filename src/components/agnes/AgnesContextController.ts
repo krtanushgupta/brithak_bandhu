@@ -25,40 +25,53 @@ export function deriveAgnesSystemState(signals: AgnesSystemSignals): AgnesState 
     return 'warning';
   }
 
+  if (
+    typeof signals.averageFeedbackRating === 'number' &&
+    signals.averageFeedbackRating > 0
+  ) {
+    if (signals.averageFeedbackRating < 2.0) return 'error';
+    if (signals.averageFeedbackRating < 3.0 || (signals.lowFeedbackCount || 0) > 0) {
+      return 'warning';
+    }
+    if (signals.averageFeedbackRating >= 4.0) return 'success';
+  }
+
   return 'idle';
 }
 
 export function getRoleGreeting(role: AccountRole, userName: string): string {
+  const firstName = userName.trim().split(/\s+/)[0] || userName;
   if (role === 'worker') {
-    return `Namaste ${userName}. I am Agnes. Ask me to check your wages, explain today's attendance, review your assignment, or help raise a fair dispute.`;
+    return `Namaste ${firstName}. I'm Agnes, your Bhritak Bandhu worksite guide. Ask me anything about your wages, attendance shifts, site assignments, or how to document a dispute — and feel free to ask follow-up questions anytime.`;
   }
   if (role === 'contractor') {
-    return `Hello ${userName}. I am Agnes, your Hybrid Moderator and Mediator. I can help inspect attendance discrepancies, pending wage calculations, OTP verification status, and Razorpay settlements.`;
+    return `Hello ${firstName}. I'm Agnes, your worksite assistant and neutral mediator. I can review your attendance logs, flag wage calculation gaps, check worker verification status, and walk through settlement steps with you.`;
   }
-  return `Hello ${userName}. I am Agnes, Bhritak Bandhu's Hybrid Moderator and Mediator. Ask me to review project workforce coverage, audit contractor submissions, or check payment authorizations.`;
+  return `Hello ${firstName}. I'm Agnes, your Bhritak Bandhu worksite guide. I can review project workforce coverage, inspect attendance and wage consistency across sites, and highlight items that need your approval.`;
 }
 
 export function getRoleSuggestedActions(role: AccountRole): string[] {
   if (role === 'worker') {
     return [
-      'Check my wages',
-      'Show my attendance',
-      'Explain my assignment',
-      'Help me raise a dispute',
+      'Check my wages and pending payouts',
+      'Summarize my attendance & OTP status',
+      'Explain my current site assignment',
+      'How do I raise a fair wage dispute?',
     ];
   }
   if (role === 'contractor') {
     return [
-      'Check attendance discrepancies',
-      'Review pending wage calculations',
-      'View worker verification status',
-      'Explain Razorpay settlement checks',
+      'Check attendance & wage discrepancies',
+      'Summarize pending wage calculations',
+      'Review worker verification status',
+      'What needs my attention today?',
     ];
   }
   return [
-    'Review project workforce',
-    'Check contractor submissions',
-    'Review payment authorization',
-    'Summarize active site risks',
+    'Summarize active projects & site risks',
+    'Check attendance & wage consistency',
+    'Review pending contractor submissions',
+    'What approvals are waiting on me?',
   ];
 }
+

@@ -20,6 +20,7 @@ import {
   Search,
   Shield,
   Sparkles,
+  Star,
   UserCheck,
   UserX,
   Users,
@@ -39,12 +40,15 @@ import {
   listAssignmentsForRole,
   listAttendanceForRole,
   listDisputesForRole,
+  listFeedbackEntriesForUser,
   listMessagesForUser,
+  listNotificationsForUser,
   listPaymentEventsForRole,
   listPaymentsForRole,
   listProjectsForRole,
   listWorkersForRole,
   listWorkRecordsForRole,
+  markNotificationRead,
   sendMessageRecord,
   sendNotification,
   updateDisputeMediation,
@@ -58,7 +62,33 @@ import {
   verifyRazorpaySignatureApi,
 } from '../services/apiClient';
 import { AgnesDrawer } from '../components/AgnesDrawer';
-import { AgnesFloatingCompanion, AgnesMascot, deriveAgnesSystemState } from '../components/agnes';
+import { DemoPersonaSwitcher } from '../components/DemoPersonaSwitcher';
+import { FeedbackDashboardPanel } from '../components/FeedbackDashboardPanel';
+import { OperationalIntelligencePanel } from '../components/OperationalIntelligencePanel';
+import { UnifiedNotificationCenter } from '../components/UnifiedNotificationCenter';
+import {
+  analyzeOperationalAnomalies,
+  buildInitialSimulatedFaceEvents,
+  type SimulatedFaceVerificationEvent,
+} from '../utils/attendanceIntelligence';
+import { computeFeedbackAnalytics } from '../utils/feedbackAnalytics';
+import {
+  classifyWorkerCategory,
+  computeShiftWageInr,
+  computeWageReconciliation,
+} from '../utils/wageLedger';
+import {
+  validateAssignmentConsistency,
+  validateBoundedText,
+  validateDailyWageInr,
+  validateShiftDateKey,
+} from '../utils/smartFormValidation';
+import {
+  AgnesFloatingCompanion,
+  AgnesMascot,
+  deriveAgnesSystemState,
+  useAgnesHoverContext,
+} from '../components/agnes';
 import { EraSwitcher } from '../components/EraSwitcher';
 import { useVisualEra } from '../hooks/useVisualEra';
 import { StatusText } from '../components/StatusText';
@@ -81,16 +111,26 @@ import type {
   AgnesCaseRecord,
   AttendanceRecord,
   DisputeRecord,
+  FeedbackEntryRecord,
   MessageRecord,
+  NotificationRecord,
   PaymentEvent,
   PaymentRecord,
   ProjectRecord,
   SiteAssignment,
+  WorkerCategory,
   WorkerProfile,
   WorkRecord,
 } from '../types';
 
-type ContractorTab = 'overview' | 'workforce' | 'attendance' | 'payments' | 'disputes' | 'messages';
+type ContractorTab =
+  | 'overview'
+  | 'workforce'
+  | 'attendance'
+  | 'payments'
+  | 'disputes'
+  | 'messages'
+  | 'feedback';
 
 interface RazorpayCheckoutResponse {
   razorpay_order_id: string;
@@ -108,8 +148,16 @@ declare global {
 }
 
 export function ContractorDashboard() {
-  const { firebaseUser, account, isAdminUser, activeRole, setPreviewRole, configStatus, logout } =
-    useAuth();
+  const {
+    firebaseUser,
+    account,
+    canSwitchDemoPersonas,
+    activeDemoPersona,
+    setDemoPersona,
+    configStatus,
+    logout,
+  } = useAuth();
+  const hoverCtx = useAgnesHoverContext();
   const { era } = useVisualEra();
   const [tab, setTab] = useState<ContractorTab>('overview');
   const [selectedProjectId, setSelectedProjectId] = useState<string>('all');
@@ -121,6 +169,7 @@ export function ContractorDashboard() {
   // Filters
   const [rosterSearch, setRosterSearch] = useState('');
   const [verFilter, setVerFilter] = useState<string>('all');
+  const [crewCategoryFilter, setCrewCategoryFilter] = useState<'all' | WorkerCategory>('all');
   const [attStatusFilter, setAttStatusFilter] = useState<string>('all');
 
   // Real Firestore collections
@@ -134,6 +183,11 @@ export function ContractorDashboard() {
   const [disputes, setDisputes] = useState<DisputeRecord[]>([]);
   const [agnesCases, setAgnesCases] = useState<AgnesCaseRecord[]>([]);
   const [messages, setMessages] = useState<MessageRecord[]>([]);
+  const [notifications, setNotifications] = useState<NotificationRecord[]>([]);
+  const [feedbackEntries, setFeedbackEntries] = useState<FeedbackEntryRecord[]>([]);
+  const [simulatedFaceEvents, setSimulatedFaceEvents] = useState<SimulatedFaceVerificationEvent[]>(
+    () => buildInitialSimulatedFaceEvents(),
+  );
   const [routeInfo, setRouteInfo] = useState<{
     routeEnabled: boolean;
     collectionGatewayConfigured: boolean;
@@ -142,10 +196,13 @@ export function ContractorDashboard() {
     distinctionNote: string;
   } | null>(null);
 
-  // Worker onboarding form
+  // Worker onboarding form (Skilled vs Profile-Less Dihadi)
+  const [newWorkerCategory, setNewWorkerCategory] = useState<WorkerCategory>('skilled');
   const [newWorkerName, setNewWorkerName] = useState('');
   const [newWorkerTrade, setNewWorkerTrade] = useState('Masonry & Plastering');
-  const [newWorkerWage, setNewWorkerWage] = useState('800');
+  const [newWorkerSkills, setNewWorkerSkills] = useState('Brick Masonry, Plastering');
+  const [newWorkerExpYears, setNewWorkerExpYears] = useState('4');
+  const [newWorkerWage, setNewWorkerWage] = useState('850');
   const [assignProjectId, setAssignProjectId] = useState('');
   const [assignWorkerId, setAssignWorkerId] = useState('');
 
@@ -182,22 +239,28 @@ export function ContractorDashboard() {
   const todayKey = getTodayDateKey();
 
   const loadData = useCallback(async () => {
-    if (!uid) return;
+    if (!uid) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
-      const [proj, wrk, asgn, att, wrec, pay, pevt, disp, cases, msgs, routeRes] = await Promise.all([
-        listProjectsForRole(uid, 'contractor'),
-        listWorkersForRole(uid, 'contractor'),
-        listAssignmentsForRole(uid, 'contractor'),
-        listAttendanceForRole(uid, 'contractor'),
-        listWorkRecordsForRole(uid, 'contractor'),
-        listPaymentsForRole(uid, 'contractor'),
-        listPaymentEventsForRole(uid, 'contractor'),
-        listDisputesForRole(uid, 'contractor'),
-        listAgnesCasesForRole(uid, 'contractor'),
-        listMessagesForUser(uid),
-        fetchRouteArchitectureApi().catch(() => null),
-      ]);
+      const [proj, wrk, asgn, att, wrec, pay, pevt, disp, cases, msgs, routeRes, fbks, notifs] =
+        await Promise.all([
+          listProjectsForRole(uid, 'contractor'),
+          listWorkersForRole(uid, 'contractor'),
+          listAssignmentsForRole(uid, 'contractor'),
+          listAttendanceForRole(uid, 'contractor'),
+          listWorkRecordsForRole(uid, 'contractor'),
+          listPaymentsForRole(uid, 'contractor'),
+          listPaymentEventsForRole(uid, 'contractor'),
+          listDisputesForRole(uid, 'contractor'),
+          listAgnesCasesForRole(uid, 'contractor'),
+          listMessagesForUser(uid),
+          fetchRouteArchitectureApi().catch(() => null),
+          listFeedbackEntriesForUser(uid).catch(() => []),
+          listNotificationsForUser(uid).catch(() => []),
+        ]);
       setProjects(proj);
       setWorkers(wrk);
       setAssignments(asgn);
@@ -208,6 +271,8 @@ export function ContractorDashboard() {
       setDisputes(disp);
       setAgnesCases(cases);
       setMessages(msgs);
+      setFeedbackEntries(fbks);
+      setNotifications(notifs);
       if (routeRes) setRouteInfo(routeRes.architecture);
       if (proj[0] && !assignProjectId) setAssignProjectId(proj[0].id);
       if (proj[0] && !msgProjectId) setMsgProjectId(proj[0].id);
@@ -310,6 +375,21 @@ export function ContractorDashboard() {
     };
   }, [scopedAssignments, scopedAttendance, scopedWorkRecords, scopedPayments, scopedDisputes, todayKey]);
 
+  const feedbackAnalytics = useMemo(
+    () => computeFeedbackAnalytics(feedbackEntries),
+    [feedbackEntries],
+  );
+
+  const assignmentConsistencyCheck = useMemo(
+    () =>
+      validateAssignmentConsistency({
+        projectId: assignProjectId,
+        workerId: assignWorkerId,
+        existingAssignments: assignments,
+      }),
+    [assignProjectId, assignWorkerId, assignments],
+  );
+
   const agnesSystemState = useMemo(
     () =>
       deriveAgnesSystemState({
@@ -322,8 +402,11 @@ export function ContractorDashboard() {
         ).length,
         flaggedAttendanceCount: scopedAttendance.filter((a) => a.status === 'Flagged').length,
         unverifiedShiftsCount: ops.pendingWorkConfirmations,
+        averageFeedbackRating:
+          feedbackAnalytics.totalCount > 0 ? feedbackAnalytics.averageRating : null,
+        lowFeedbackCount: feedbackAnalytics.lowRatingCount,
       }),
-    [quickMarkingId, feedback, ops, scopedPayments, scopedAttendance],
+    [quickMarkingId, feedback, ops, scopedPayments, scopedAttendance, feedbackAnalytics],
   );
 
   // Workforce Distribution Slices (By Site or By Trade)
@@ -358,15 +441,39 @@ export function ContractorDashboard() {
       .sort((a, b) => b.count - a.count);
   }, [distMode, projects, assignments, scopedAssignments]);
 
-  // Filtered Roster & Attendance
+  // Filtered Roster & Attendance + Reconciliation & Operational Intelligence
   const filteredWorkers = useMemo(() => {
     const q = rosterSearch.trim().toLowerCase();
     return workers.filter((w) => {
       if (verFilter !== 'all' && w.verificationStatus !== verFilter) return false;
+      const cat = classifyWorkerCategory(w.trade, w.workerCategory);
+      if (crewCategoryFilter !== 'all' && cat !== crewCategoryFilter) return false;
       if (!q) return true;
       return w.displayName.toLowerCase().includes(q) || w.trade.toLowerCase().includes(q);
     });
-  }, [workers, verFilter, rosterSearch]);
+  }, [workers, verFilter, crewCategoryFilter, rosterSearch]);
+
+  const wageReconciliation = useMemo(
+    () => computeWageReconciliation(scopedAttendance, scopedPayments, scopedAssignments),
+    [scopedAttendance, scopedPayments, scopedAssignments],
+  );
+
+  const operationalAnomalies = useMemo(
+    () =>
+      analyzeOperationalAnomalies({
+        assignments: scopedAssignments,
+        attendance: scopedAttendance,
+        workRecords: scopedWorkRecords,
+        payments: scopedPayments,
+        disputes: scopedDisputes,
+      }),
+    [scopedAssignments, scopedAttendance, scopedWorkRecords, scopedPayments, scopedDisputes],
+  );
+
+  const selectedAttAssignment = useMemo(
+    () => assignments.find((a) => a.id === attAssignmentId) || null,
+    [assignments, attAssignmentId],
+  );
 
   const filteredAttendance = useMemo(() => {
     if (attStatusFilter === 'all') return scopedAttendance;
@@ -377,16 +484,30 @@ export function ContractorDashboard() {
   const handleAddWorker = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
+    const isDihadi = newWorkerCategory === 'profileless_dihadi';
     try {
       await createManagedWorker({
         contractorId: uid,
         builderId: projects[0]?.builderId || '',
         displayName: newWorkerName,
-        trade: newWorkerTrade,
-        dailyWageInr: Number(newWorkerWage) || 800,
+        trade: isDihadi ? 'Daily-Wage Dihadi Helper (Zero-Profile)' : newWorkerTrade,
+        workerCategory: newWorkerCategory,
+        skills: isDihadi
+          ? []
+          : newWorkerSkills
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean),
+        experienceYears: isDihadi ? 0 : Number(newWorkerExpYears) || 0,
+        dailyWageInr: Number(newWorkerWage) || (isDihadi ? 650 : 850),
       });
       setNewWorkerName('');
-      setFeedback({ type: 'ok', text: 'Worker onboarded to your contractor roster.' });
+      setFeedback({
+        type: 'ok',
+        text: isDihadi
+          ? 'Profile-Less Dihadi worker added instantly with zero-profile entry.'
+          : 'Skilled worker profile added to your contractor roster.',
+      });
       await loadData();
     } catch (err) {
       setFeedback({
@@ -833,7 +954,23 @@ export function ContractorDashboard() {
       count: ops.openDisputes || undefined,
     },
     { id: 'messages', label: 'Messages', icon: MessageSquare },
+    {
+      id: 'feedback',
+      label: 'Feedback & Mood',
+      icon: Star,
+      count: feedbackEntries.length || undefined,
+    },
   ];
+
+  const contractorNavHoverDetail: Record<ContractorTab, string> = {
+    overview: 'Daily crew attendance summary, active site assignments, and wage settlement health.',
+    workforce: 'Onboard Skilled and Profile-Less Dihadi workers and allocate them to active sites.',
+    attendance: 'Mark shifts, dispatch single-use 6-digit Attendance OTPs, and submit work logs.',
+    payments: 'Initiate Razorpay wage payouts and verify immutable disbursement receipts.',
+    disputes: 'Respond factually to worker disputes and invoke neutral Agnes AI mediation.',
+    messages: 'Communicate site progress and wage clearance requests directly to the Builder.',
+    feedback: 'Track site ratings, sentiment breakdown, and live rating-driven Agnes mood.',
+  };
 
   return (
     <div
@@ -864,6 +1001,15 @@ export function ContractorDashboard() {
                   key={item.id}
                   type="button"
                   onClick={() => setTab(item.id)}
+                  onMouseEnter={() =>
+                    hoverCtx?.scheduleHoverExplanation({
+                      id: `contractor-nav-${item.id}`,
+                      title: item.label,
+                      detail: contractorNavHoverDetail[item.id],
+                      state: item.id === 'disputes' && ops.openDisputes > 0 ? 'warning' : 'listening',
+                    })
+                  }
+                  onMouseLeave={() => hoverCtx?.clearHoverExplanation(`contractor-nav-${item.id}`)}
                   className={`w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl text-sm font-medium transition-all whitespace-nowrap cursor-pointer ${
                     active
                       ? 'bg-red-600/18 text-white border border-red-500/40'
@@ -974,33 +1120,55 @@ export function ContractorDashboard() {
                 </div>
               )}
 
-              {isAdminUser && (
-                <div className="hidden xl:flex items-center gap-1 bg-white/[0.05] backdrop-blur-md border border-white/[0.11] rounded-xl p-1">
-                  {(['builder', 'contractor', 'worker'] as const).map((r) => (
-                    <button
-                      key={r}
-                      type="button"
-                      onClick={() => setPreviewRole(r)}
-                      className={`px-2.5 py-1 text-xs font-medium rounded-lg transition-colors whitespace-nowrap cursor-pointer ${
-                        activeRole === r
-                          ? 'bg-red-600 text-white'
-                          : 'text-zinc-400 hover:text-white'
-                      }`}
-                    >
-                      {r.charAt(0).toUpperCase() + r.slice(1)}
-                    </button>
-                  ))}
+              {canSwitchDemoPersonas && (
+                <div className="hidden xl:flex">
+                  <DemoPersonaSwitcher
+                    activePersona={activeDemoPersona}
+                    onSelect={setDemoPersona}
+                    theme="dark"
+                  />
                 </div>
               )}
 
-              <MagneticButton
-                type="button"
-                onClick={() => setTab('payments')}
-                className="min-h-[36px] px-3.5 bg-red-600 hover:bg-red-500 text-white text-xs font-semibold rounded-xl inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+              <UnifiedNotificationCenter
+                theme="dark"
+                role="contractor"
+                notifications={notifications}
+                onMarkNotificationRead={(id) => {
+                  void markNotificationRead(id).then(() => loadData());
+                }}
+                simulatedFaceEvents={simulatedFaceEvents}
+                onSimulatedFaceEventsChange={setSimulatedFaceEvents}
+                attendance={scopedAttendance}
+                onReviewAttendance={() => setTab('attendance')}
+                onNavigateCategory={(cat) => {
+                  if (cat === 'Payment') setTab('payments');
+                  else if (cat === 'Dispute') setTab('disputes');
+                  else setTab('attendance');
+                }}
+              />
+
+              <div
+                onMouseEnter={() =>
+                  hoverCtx?.scheduleHoverExplanation({
+                    id: 'contractor-pay-wage',
+                    title: 'Disburse Verified Wage',
+                    detail:
+                      'Opens the Razorpay wage disbursement ledger where completed payouts reconcile via backend signature verification.',
+                    state: 'listening',
+                  })
+                }
+                onMouseLeave={() => hoverCtx?.clearHoverExplanation('contractor-pay-wage')}
               >
-                <CreditCard className="w-3.5 h-3.5" />
-                <span>Pay Wage</span>
-              </MagneticButton>
+                <MagneticButton
+                  type="button"
+                  onClick={() => setTab('payments')}
+                  className="min-h-[36px] px-3.5 bg-red-600 hover:bg-red-500 text-white text-xs font-semibold rounded-xl inline-flex items-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer"
+                >
+                  <CreditCard className="w-3.5 h-3.5" />
+                  <span>Pay Wage</span>
+                </MagneticButton>
+              </div>
 
               <button
                 type="button"
@@ -1558,6 +1726,17 @@ export function ContractorDashboard() {
                       />
                     </div>
                   </div>
+
+                  <OperationalIntelligencePanel
+                    theme="dark"
+                    anomalies={operationalAnomalies}
+                    onInspectCategory={(cat) => {
+                      if (cat === 'Payment Risk') setTab('payments');
+                      else if (cat === 'Dispute Escalation') setTab('disputes');
+                      else setTab('attendance');
+                    }}
+                    onAskAgnes={() => setAgnesOpen(true)}
+                  />
                 </motion.div>
               )}
 
@@ -1576,36 +1755,153 @@ export function ContractorDashboard() {
                       onSubmit={handleAddWorker}
                       className="p-6 rounded-2xl bb-glass-dark space-y-4"
                     >
-                      <h3 className="font-display text-base font-bold text-white flex items-center gap-2">
-                        <Plus className="w-4 h-4 text-red-400" />
-                        <span>Onboard Site Worker</span>
-                      </h3>
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="font-display text-base font-bold text-white flex items-center gap-2">
+                          <Plus className="w-4 h-4 text-red-400" />
+                          <span>Onboard Site Worker</span>
+                        </h3>
+                        <div className="flex items-center gap-1 bg-white/[0.04] border border-white/10 rounded-lg p-0.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setNewWorkerCategory('skilled');
+                              if (newWorkerTrade.toLowerCase().includes('dihadi')) {
+                                setNewWorkerTrade('Masonry & Plastering');
+                              }
+                              setNewWorkerWage('850');
+                            }}
+                            className={`px-2 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                              newWorkerCategory === 'skilled'
+                                ? 'bg-red-600 text-white'
+                                : 'text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            Skilled
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setNewWorkerCategory('profileless_dihadi');
+                              setNewWorkerTrade('Daily-Wage Dihadi Helper (Zero-Profile)');
+                              setNewWorkerWage('650');
+                              hoverCtx?.setValidationReaction({
+                                fieldId: 'contractor-dihadi-preset',
+                                state: 'greeting',
+                                message:
+                                  'Profile-Less Dihadi mode active (₹650/day) — enter worker name and wage only; no resume or skills needed.',
+                              });
+                            }}
+                            className={`px-2 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                              newWorkerCategory === 'profileless_dihadi'
+                                ? 'bg-amber-500 text-zinc-950'
+                                : 'text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            Dihadi (Zero-Profile)
+                          </button>
+                        </div>
+                      </div>
                       <input
                         type="text"
                         required
-                        placeholder="Worker Full Name"
+                        placeholder={
+                          newWorkerCategory === 'profileless_dihadi'
+                            ? 'Dihadi Worker Name (Zero-Profile Instant Entry)'
+                            : 'Skilled Worker Full Name'
+                        }
                         value={newWorkerName}
-                        onChange={(e) => setNewWorkerName(e.target.value)}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setNewWorkerName(val);
+                          const check = validateBoundedText(val, 'Worker name', 2, 100);
+                          if (check.message) {
+                            hoverCtx?.setValidationReaction({
+                              fieldId: 'contractor-worker-name',
+                              state: check.agnesState,
+                              message: check.message,
+                            });
+                          } else {
+                            hoverCtx?.clearValidationReaction('contractor-worker-name');
+                          }
+                        }}
+                        onBlur={() => hoverCtx?.clearValidationReaction('contractor-worker-name')}
                         className="w-full bg-[#16161C] border border-white/10 rounded-lg px-3.5 py-2.5 text-sm text-white"
                       />
-                      <input
-                        type="text"
-                        required
-                        placeholder="Trade (e.g., Bar Bender, Mason, Electrician)"
-                        value={newWorkerTrade}
-                        onChange={(e) => setNewWorkerTrade(e.target.value)}
-                        className="w-full bg-[#16161C] border border-white/10 rounded-lg px-3.5 py-2.5 text-sm text-white"
-                      />
-                      <input
-                        type="number"
-                        required
-                        min={100}
-                        max={50000}
-                        placeholder="Daily Wage (INR)"
-                        value={newWorkerWage}
-                        onChange={(e) => setNewWorkerWage(e.target.value)}
-                        className="w-full bg-[#16161C] border border-white/10 rounded-lg px-3.5 py-2.5 text-sm font-mono tabular-nums text-white"
-                      />
+                      {newWorkerCategory === 'skilled' ? (
+                        <>
+                          <div className="grid grid-cols-3 gap-2">
+                            <input
+                              type="text"
+                              required
+                              placeholder="Primary Trade (e.g., Bar Bender, Mason)"
+                              value={newWorkerTrade}
+                              onChange={(e) => setNewWorkerTrade(e.target.value)}
+                              className="col-span-2 bg-[#16161C] border border-white/10 rounded-lg px-3.5 py-2.5 text-sm text-white"
+                            />
+                            <input
+                              type="number"
+                              min={0}
+                              max={60}
+                              placeholder="Yrs Exp"
+                              value={newWorkerExpYears}
+                              onChange={(e) => setNewWorkerExpYears(e.target.value)}
+                              className="bg-[#16161C] border border-white/10 rounded-lg px-3 py-2.5 text-sm font-mono tabular-nums text-white"
+                            />
+                          </div>
+                          <input
+                            type="text"
+                            placeholder="Skills (comma-separated, e.g., Rebar Tying, Shuttering)"
+                            value={newWorkerSkills}
+                            onChange={(e) => setNewWorkerSkills(e.target.value)}
+                            className="w-full bg-[#16161C] border border-white/10 rounded-lg px-3.5 py-2.5 text-sm text-white"
+                          />
+                        </>
+                      ) : (
+                        <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200">
+                          Zero-Profile Dihadi Mode: No CV, trade certificate, or skills list
+                          required. Worker participates in the same OTP &amp; Builder wage-lock
+                          ledger.
+                        </div>
+                      )}
+                      <div className="space-y-1">
+                        <input
+                          type="number"
+                          required
+                          min={100}
+                          max={50000}
+                          placeholder="Daily Wage (INR)"
+                          value={newWorkerWage}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setNewWorkerWage(val);
+                            const check = validateDailyWageInr(val);
+                            if (check.message) {
+                              hoverCtx?.setValidationReaction({
+                                fieldId: 'contractor-worker-wage',
+                                state: check.agnesState,
+                                message: check.message,
+                              });
+                            } else {
+                              hoverCtx?.clearValidationReaction('contractor-worker-wage');
+                            }
+                          }}
+                          onBlur={() => hoverCtx?.clearValidationReaction('contractor-worker-wage')}
+                          className="w-full bg-[#16161C] border border-white/10 rounded-lg px-3.5 py-2.5 text-sm font-mono tabular-nums text-white"
+                        />
+                        {newWorkerWage.trim().length > 0 && (
+                          <p
+                            className={`text-[11px] ${
+                              validateDailyWageInr(newWorkerWage).severity === 'error'
+                                ? 'text-rose-400'
+                                : validateDailyWageInr(newWorkerWage).severity === 'warning'
+                                  ? 'text-amber-300'
+                                  : 'text-emerald-400'
+                            }`}
+                          >
+                            {validateDailyWageInr(newWorkerWage).message}
+                          </p>
+                        )}
+                      </div>
                       <button
                         type="submit"
                         className="w-full py-2.5 bg-red-600 hover:bg-red-500 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
@@ -1624,7 +1920,20 @@ export function ContractorDashboard() {
                       <select
                         required
                         value={assignProjectId}
-                        onChange={(e) => setAssignProjectId(e.target.value)}
+                        onChange={(e) => {
+                          const nextProj = e.target.value;
+                          setAssignProjectId(nextProj);
+                          const check = validateAssignmentConsistency({
+                            projectId: nextProj,
+                            workerId: assignWorkerId,
+                            existingAssignments: assignments,
+                          });
+                          hoverCtx?.setValidationReaction({
+                            fieldId: 'contractor-assign-check',
+                            state: check.agnesState,
+                            message: check.message,
+                          });
+                        }}
                         className="w-full bg-[#16161C] border border-white/10 rounded-lg px-3 py-2.5 text-sm text-white"
                       >
                         <option value="">Select Project</option>
@@ -1637,7 +1946,20 @@ export function ContractorDashboard() {
                       <select
                         required
                         value={assignWorkerId}
-                        onChange={(e) => setAssignWorkerId(e.target.value)}
+                        onChange={(e) => {
+                          const nextWorker = e.target.value;
+                          setAssignWorkerId(nextWorker);
+                          const check = validateAssignmentConsistency({
+                            projectId: assignProjectId,
+                            workerId: nextWorker,
+                            existingAssignments: assignments,
+                          });
+                          hoverCtx?.setValidationReaction({
+                            fieldId: 'contractor-assign-check',
+                            state: check.agnesState,
+                            message: check.message,
+                          });
+                        }}
                         className="w-full bg-[#16161C] border border-white/10 rounded-lg px-3 py-2.5 text-sm text-white"
                       >
                         <option value="">Select Worker</option>
@@ -1647,9 +1969,18 @@ export function ContractorDashboard() {
                           </option>
                         ))}
                       </select>
+                      {assignProjectId && assignWorkerId && assignmentConsistencyCheck.message && (
+                        <p
+                          className={`text-[11px] ${
+                            assignmentConsistencyCheck.valid ? 'text-emerald-400' : 'text-amber-300'
+                          }`}
+                        >
+                          {assignmentConsistencyCheck.message}
+                        </p>
+                      )}
                       <button
                         type="submit"
-                        className="w-full py-2.5 bg-white/10 hover:bg-white/15 text-white text-sm font-semibold rounded-lg"
+                        className="w-full py-2.5 bg-white/10 hover:bg-white/15 text-white text-sm font-semibold rounded-lg cursor-pointer"
                       >
                         Create Site Assignment
                       </button>
@@ -1661,7 +1992,29 @@ export function ContractorDashboard() {
                       <h3 className="font-display text-base font-bold text-white">
                         Worker Roster &amp; Verification ({filteredWorkers.length})
                       </h3>
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="inline-flex rounded-lg bg-[#16161C] border border-white/10 p-0.5 text-[11px]">
+                          {(
+                            [
+                              ['all', 'All Crew'],
+                              ['skilled', 'Skilled'],
+                              ['profileless_dihadi', 'Dihadi'],
+                            ] as const
+                          ).map(([value, label]) => (
+                            <button
+                              key={value}
+                              type="button"
+                              onClick={() => setCrewCategoryFilter(value)}
+                              className={`px-2 py-1 rounded-md font-medium transition-colors cursor-pointer ${
+                                crewCategoryFilter === value
+                                  ? 'bg-red-600 text-white'
+                                  : 'text-zinc-400 hover:text-white'
+                              }`}
+                            >
+                              {label}
+                            </button>
+                          ))}
+                        </div>
                         <div className="relative">
                           <Search className="w-3.5 h-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
                           <input
@@ -1695,24 +2048,55 @@ export function ContractorDashboard() {
                           <thead className="text-xs text-zinc-500 border-b border-white/[0.08]">
                             <tr>
                               <th className="pb-2.5 font-medium">Worker</th>
-                              <th className="pb-2.5 font-medium">Trade</th>
+                              <th className="pb-2.5 font-medium">Category &amp; Trade</th>
                               <th className="pb-2.5 font-medium text-right">Daily Wage</th>
                               <th className="pb-2.5 font-medium text-right">Verification</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-white/[0.06]">
-                            {filteredWorkers.map((w) => (
-                              <tr key={w.id} className="hover:bg-white/[0.02]">
-                                <td className="py-3 font-medium text-white">{w.displayName}</td>
-                                <td className="py-3 text-zinc-400">{w.trade}</td>
-                                <td className="py-3 text-right font-mono tabular-nums text-zinc-200">
-                                  ₹{w.dailyWageInr.toLocaleString('en-IN')}
-                                </td>
-                                <td className="py-3 text-right">
-                                  <StatusText status={w.verificationStatus} />
-                                </td>
-                              </tr>
-                            ))}
+                            {filteredWorkers.map((w) => {
+                              const category = classifyWorkerCategory(w.trade, w.workerCategory);
+                              return (
+                                <tr key={w.id} className="hover:bg-white/[0.02]">
+                                  <td className="py-3 font-medium text-white">
+                                    <div>{w.displayName}</div>
+                                    <div className="text-[11px] font-normal text-zinc-500 truncate max-w-[200px]">
+                                      {w.workProfileSummary ||
+                                        (w.isOpenForAssignment
+                                          ? 'Available for site assignment'
+                                          : 'Assigned to active site')}
+                                    </div>
+                                  </td>
+                                  <td className="py-3 text-zinc-300">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span
+                                        className={`inline-block text-[10px] font-semibold uppercase tracking-wide px-1.5 py-0.5 rounded border ${
+                                          category === 'profileless_dihadi'
+                                            ? 'bg-amber-500/15 border-amber-500/30 text-amber-300'
+                                            : 'bg-sky-500/15 border-sky-500/30 text-sky-300'
+                                        }`}
+                                      >
+                                        {category === 'profileless_dihadi'
+                                          ? 'Zero-Profile Dihadi'
+                                          : `Skilled${w.experienceYears ? ` · ${w.experienceYears}y` : ''}`}
+                                      </span>
+                                      <span className="text-zinc-300">{w.trade}</span>
+                                    </div>
+                                    {category === 'skilled' && w.skills && w.skills.length > 0 && (
+                                      <div className="mt-1 text-[11px] text-zinc-500 truncate max-w-[240px]">
+                                        {w.skills.slice(0, 3).join(' · ')}
+                                      </div>
+                                    )}
+                                  </td>
+                                  <td className="py-3 text-right font-mono tabular-nums text-zinc-200">
+                                    ₹{w.dailyWageInr.toLocaleString('en-IN')}
+                                  </td>
+                                  <td className="py-3 text-right">
+                                    <StatusText status={w.verificationStatus} />
+                                  </td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>
@@ -1731,6 +2115,48 @@ export function ContractorDashboard() {
                   transition={{ duration: 0.26, ease: BB_EASE }}
                   className="space-y-6"
                 >
+                  {/* Contractor Wage Accountability & Skilled/Dihadi Reconciliation Bar */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <div className="p-3.5 rounded-xl bb-glass-dark border border-white/[0.08]">
+                      <div className="text-[11px] text-zinc-400">Logged Crew Wages</div>
+                      <div className="font-mono text-lg font-bold text-white tabular-nums">
+                        ₹{wageReconciliation.totalLoggedInr.toLocaleString('en-IN')}
+                      </div>
+                      <div className="text-[10px] text-zinc-500">
+                        Skilled {wageReconciliation.skilledShiftsCount} · Dihadi{' '}
+                        {wageReconciliation.dihadiShiftsCount} shifts
+                      </div>
+                    </div>
+                    <div className="p-3.5 rounded-xl bg-emerald-500/[0.08] border border-emerald-500/25">
+                      <div className="text-[11px] text-emerald-300">Builder Wage-Locked</div>
+                      <div className="font-mono text-lg font-bold text-emerald-300 tabular-nums">
+                        ₹{wageReconciliation.lockedWagesInr.toLocaleString('en-IN')}
+                      </div>
+                      <div className="text-[10px] text-emerald-400/80">
+                        {wageReconciliation.lockedShiftCount} verified shift
+                        {wageReconciliation.lockedShiftCount === 1 ? '' : 's'}
+                      </div>
+                    </div>
+                    <div className="p-3.5 rounded-xl bg-amber-500/[0.08] border border-amber-500/25">
+                      <div className="text-[11px] text-amber-300">Pending Lock</div>
+                      <div className="font-mono text-lg font-bold text-amber-300 tabular-nums">
+                        ₹{wageReconciliation.unlockedPendingInr.toLocaleString('en-IN')}
+                      </div>
+                      <div className="text-[10px] text-amber-400/80">
+                        {wageReconciliation.unlockedShiftCount} awaiting Builder review
+                      </div>
+                    </div>
+                    <div className="p-3.5 rounded-xl bb-glass-dark border border-white/[0.08]">
+                      <div className="text-[11px] text-zinc-400">Net Payable Balance</div>
+                      <div className="font-mono text-lg font-bold text-white tabular-nums">
+                        ₹{wageReconciliation.netUnpaidBalanceInr.toLocaleString('en-IN')}
+                      </div>
+                      <div className="text-[10px] text-zinc-500">
+                        Paid ₹{wageReconciliation.paidOutInr.toLocaleString('en-IN')}
+                      </div>
+                    </div>
+                  </div>
+
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                     <form
                       onSubmit={handleRecordAttendance}
@@ -1752,17 +2178,46 @@ export function ContractorDashboard() {
                           </option>
                         ))}
                       </select>
-                      <select
-                        value={attShiftType}
-                        onChange={(e) =>
-                          setAttShiftType(e.target.value as 'Full Day' | 'Half Day' | 'Overtime')
-                        }
-                        className="w-full bg-[#16161C] border border-white/10 rounded-lg px-3 py-2.5 text-sm text-white"
-                      >
-                        <option value="Full Day">Full Day (1.0x)</option>
-                        <option value="Half Day">Half Day (0.5x)</option>
-                        <option value="Overtime">Overtime (1.5x)</option>
-                      </select>
+                      <div className="space-y-1">
+                        <select
+                          value={attShiftType}
+                          onChange={(e) => {
+                            const nextShift = e.target.value as 'Full Day' | 'Half Day' | 'Overtime';
+                            setAttShiftType(nextShift);
+                            const check = validateShiftDateKey(todayKey, nextShift, todayKey);
+                            hoverCtx?.setValidationReaction({
+                              fieldId: 'contractor-shift-type',
+                              state: check.agnesState,
+                              message: check.message,
+                            });
+                          }}
+                          onBlur={() => hoverCtx?.clearValidationReaction('contractor-shift-type')}
+                          className="w-full bg-[#16161C] border border-white/10 rounded-lg px-3 py-2.5 text-sm text-white"
+                        >
+                          <option value="Full Day">Full Day · Morning/Day Shift (1.0x)</option>
+                          <option value="Half Day">Half Day · Partial Shift (0.5x)</option>
+                          <option value="Overtime">Overtime · Extended/Night Shift (1.5x)</option>
+                        </select>
+                        {attShiftType === 'Overtime' && (
+                          <p className="text-[11px] text-amber-300">
+                            {validateShiftDateKey(todayKey, attShiftType, todayKey).message}
+                          </p>
+                        )}
+                      </div>
+                      {selectedAttAssignment && (
+                        <div className="p-3 rounded-lg bg-white/[0.04] border border-white/[0.08] flex items-center justify-between text-xs">
+                          <span className="text-zinc-400">
+                            Calculated Shift Wage ({attShiftType})
+                          </span>
+                          <span className="font-mono font-bold text-emerald-300 tabular-nums">
+                            ₹
+                            {computeShiftWageInr(
+                              selectedAttAssignment.dailyWageInr,
+                              attShiftType,
+                            ).toLocaleString('en-IN')}
+                          </span>
+                        </div>
+                      )}
                       <button
                         type="submit"
                         className="w-full py-2.5 bg-red-600 hover:bg-red-500 text-white text-sm font-semibold rounded-lg transition-colors cursor-pointer"
@@ -2284,6 +2739,28 @@ export function ContractorDashboard() {
                       </div>
                     )}
                   </div>
+                </motion.div>
+              )}
+
+              {/* TAB 7: FEEDBACK INTELLIGENCE & RATING-DRIVEN MASCOT MOOD */}
+              {tab === 'feedback' && (
+                <motion.div
+                  key="contractor-feedback"
+                  initial={{ opacity: 0, y: 12 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  exit={{ opacity: 0, y: -8 }}
+                  transition={{ duration: 0.26, ease: BB_EASE }}
+                >
+                  <FeedbackDashboardPanel
+                    uid={uid}
+                    authorName={account?.displayName || 'Contractor'}
+                    authorRole="contractor"
+                    authorPersona="contractor"
+                    projects={projects}
+                    entries={feedbackEntries}
+                    onSubmitted={loadData}
+                    theme="dark"
+                  />
                 </motion.div>
               )}
             </AnimatePresence>

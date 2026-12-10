@@ -141,6 +141,15 @@ export async function fetchAuthoritativeAttendanceDoc(
   }
 }
 
+export interface AuthoritativeUserProfile {
+  uid: string;
+  displayName: string;
+  accountType: 'builder' | 'contractor' | 'worker';
+  organization: string;
+  trade: string;
+  verificationStatus: string;
+}
+
 /**
  * Fetches the authenticated user's own private contact phone number from Firestore.
  */
@@ -166,3 +175,47 @@ export async function fetchCallerPrivateContactPhone(
     return null;
   }
 }
+
+/**
+ * Fetches the authenticated caller's own authoritative /users/{uid} account document
+ * using their verified Firebase ID token (strictly read-only, enforced by Firestore Security Rules).
+ */
+export async function fetchCallerUserProfile(
+  uid: string,
+  callerBearerToken: string,
+): Promise<AuthoritativeUserProfile | null> {
+  const url = buildDocumentUrl(`users/${uid}`);
+  if (!url) return null;
+
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${callerBearerToken}`,
+      },
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as FirestoreRestDoc;
+    const fields = body.fields || {};
+    const accountTypeRaw = readStr(fields, 'accountType');
+    if (
+      accountTypeRaw !== 'builder' &&
+      accountTypeRaw !== 'contractor' &&
+      accountTypeRaw !== 'worker'
+    ) {
+      return null;
+    }
+
+    return {
+      uid,
+      displayName: readStr(fields, 'displayName'),
+      accountType: accountTypeRaw,
+      organization: readStr(fields, 'organization'),
+      trade: readStr(fields, 'trade'),
+      verificationStatus: readStr(fields, 'verificationStatus'),
+    };
+  } catch {
+    return null;
+  }
+}
+

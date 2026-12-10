@@ -10,10 +10,12 @@ import { OnboardingPage } from './pages/OnboardingPage';
 import { BuilderDashboard } from './dashboards/BuilderDashboard';
 import { ContractorDashboard } from './dashboards/ContractorDashboard';
 import { WorkerDashboard } from './dashboards/WorkerDashboard';
+import { AgnesHoverProvider } from './components/agnes';
 import { BB_EASE, GlassAmbientBackdrop } from './components/ui/MotionPrimitives';
 
 function AppRouter() {
-  const { firebaseUser, account, authReady, loadingAccount, activeRole } = useAuth();
+  const { isAuthenticated, firebaseUser, account, authReady, loadingAccount, activeRole } =
+    useAuth();
   const [showIntro, setShowIntro] = useState<boolean>(() => {
     try {
       return !sessionStorage.getItem('bb_intro_seen');
@@ -46,7 +48,7 @@ function AppRouter() {
     );
   }
 
-  const viewKey = !firebaseUser
+  const viewKey = !isAuthenticated
     ? 'landing'
     : !account
       ? 'onboarding'
@@ -89,9 +91,11 @@ export default function App() {
     <MotionConfig reducedMotion="user">
       <ErrorBoundary>
         <VisualEraProvider>
-          <AuthProvider>
-            <AppRouter />
-          </AuthProvider>
+          <AgnesHoverProvider>
+            <AuthProvider>
+              <AppRouter />
+            </AuthProvider>
+          </AgnesHoverProvider>
         </VisualEraProvider>
       </ErrorBoundary>
     </MotionConfig>
