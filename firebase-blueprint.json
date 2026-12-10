@@ -1,0 +1,434 @@
+{
+  "entities": {
+    "UserAccount": {
+      "title": "UserAccount",
+      "description": "Core authenticated user account role profile without PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "accountType": { "type": "string", "enum": ["builder", "contractor", "worker"] },
+        "organization": { "type": "string", "maxLength": 120 },
+        "trade": { "type": "string", "maxLength": 80 },
+        "verificationStatus": { "type": "string", "enum": ["Pending", "Under Review", "Verified", "Rejected"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "accountType", "verificationStatus", "createdAt", "updatedAt"]
+    },
+    "UserPrivatePii": {
+      "title": "UserPrivatePii",
+      "description": "Strictly owner-isolated PII such as email, verified phone status, address, and linked bank account ID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 24 },
+        "phoneVerified": { "type": "boolean" },
+        "phoneVerifiedAt": { "type": "string", "maxLength": 40 },
+        "phoneVerificationAttestation": { "type": "string", "maxLength": 64 },
+        "address": { "type": "string", "maxLength": 240 },
+        "razorpayLinkedAccountId": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "BuilderProfile": {
+      "title": "BuilderProfile",
+      "description": "Non-PII builder directory card for project ownership.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "companyName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "city": { "type": "string", "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "displayName", "companyName", "createdAt", "updatedAt"]
+    },
+    "ContractorProfile": {
+      "title": "ContractorProfile",
+      "description": "Non-PII contractor directory card for builder-contractor associations.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdByUid": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "builderId": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "firmName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "specialization": { "type": "string", "maxLength": 100 },
+        "isOpenForAssignment": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "createdByUid", "builderId", "displayName", "firmName", "isOpenForAssignment", "createdAt", "updatedAt"]
+    },
+    "WorkerProfile": {
+      "title": "WorkerProfile",
+      "description": "Non-PII worker profile for site roster, wage rate, and verification status.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdByUid": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contractorId": { "type": "string", "maxLength": 128 },
+        "builderId": { "type": "string", "maxLength": 128 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "trade": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "dailyWageInr": { "type": "number" },
+        "verificationStatus": { "type": "string", "enum": ["Pending", "Under Review", "Verified", "Rejected"] },
+        "isOpenForAssignment": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "createdByUid", "contractorId", "builderId", "displayName", "trade", "dailyWageInr", "verificationStatus", "isOpenForAssignment", "createdAt", "updatedAt"]
+    },
+    "Project": {
+      "title": "Project",
+      "description": "Construction site project owned by a builder with assigned contractors and workers.",
+      "type": "object",
+      "properties": {
+        "builderId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "builderName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "siteLocation": { "type": "string", "minLength": 2, "maxLength": 200 },
+        "siteCode": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "budgetInr": { "type": "number" },
+        "progressPercent": { "type": "number" },
+        "status": { "type": "string", "enum": ["Active", "On Hold", "Completed"] },
+        "contractorIds": { "type": "array" },
+        "workerIds": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["builderId", "builderName", "name", "siteLocation", "siteCode", "budgetInr", "progressPercent", "status", "contractorIds", "workerIds", "createdAt", "updatedAt"]
+    },
+    "SiteAssignment": {
+      "title": "SiteAssignment",
+      "description": "Explicit relational binding between a project, contractor, and worker.",
+      "type": "object",
+      "properties": {
+        "projectId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "builderId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contractorId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contractorName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "workerId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "trade": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "dailyWageInr": { "type": "number" },
+        "workerAcknowledged": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["Assigned", "Active", "Completed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["projectId", "projectName", "builderId", "contractorId", "contractorName", "workerId", "workerName", "trade", "dailyWageInr", "workerAcknowledged", "status", "createdAt", "updatedAt"]
+    },
+    "AttendanceRecord": {
+      "title": "AttendanceRecord",
+      "description": "Daily project-based attendance with GPS, 6-digit OTP verification, and terminal lock.",
+      "type": "object",
+      "properties": {
+        "projectId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "assignmentId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "builderId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contractorId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workerId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "dateKey": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "shiftType": { "type": "string", "enum": ["Full Day", "Half Day", "Overtime"] },
+        "wageEarnedInr": { "type": "number" },
+        "status": { "type": "string", "enum": ["Marked", "OTP Confirmed", "Verified", "Flagged"] },
+        "workerAcknowledged": { "type": "boolean" },
+        "otpVerified": { "type": "boolean" },
+        "otpAttestationHash": { "type": "string", "maxLength": 64 },
+        "gpsCoords": { "type": "string", "maxLength": 80 },
+        "evidenceSource": { "type": "string", "enum": ["Worker", "Contractor", "Builder", "Agnes", "Site Proof"] },
+        "locked": { "type": "boolean" },
+        "recordedByUid": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["projectId", "projectName", "assignmentId", "builderId", "contractorId", "workerId", "workerName", "dateKey", "shiftType", "wageEarnedInr", "status", "workerAcknowledged", "otpVerified", "evidenceSource", "locked", "recordedByUid", "createdAt", "updatedAt"]
+    },
+    "WorkRecord": {
+      "title": "WorkRecord",
+      "description": "Contractor-submitted work completion log reviewed by Builder and acknowledged by Worker.",
+      "type": "object",
+      "properties": {
+        "projectId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "assignmentId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "builderId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contractorId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workerId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "taskTitle": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "workSummary": { "type": "string", "minLength": 2, "maxLength": 800 },
+        "dateKey": { "type": "string", "minLength": 8, "maxLength": 20 },
+        "agreedWageInr": { "type": "number" },
+        "builderReviewStatus": { "type": "string", "enum": ["Pending", "Approved", "Flagged"] },
+        "workerAcknowledged": { "type": "boolean" },
+        "otpVerified": { "type": "boolean" },
+        "discrepancyNote": { "type": "string", "maxLength": 400 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["projectId", "projectName", "assignmentId", "builderId", "contractorId", "workerId", "workerName", "taskTitle", "workSummary", "dateKey", "agreedWageInr", "builderReviewStatus", "workerAcknowledged", "otpVerified", "createdAt", "updatedAt"]
+    },
+    "WorkProof": {
+      "title": "WorkProof",
+      "description": "Timestamped work evidence metadata and Agnes Vision inspection summary.",
+      "type": "object",
+      "properties": {
+        "projectId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workRecordId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "builderId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contractorId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workerId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "submittedByUid": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sourceType": { "type": "string", "enum": ["Worker", "Contractor", "Builder", "Agnes", "CCTV/Site"] },
+        "caption": { "type": "string", "minLength": 2, "maxLength": 300 },
+        "gpsCoords": { "type": "string", "maxLength": 80 },
+        "agnesVisionSummary": { "type": "string", "maxLength": 1000 },
+        "reviewStatus": { "type": "string", "enum": ["Pending", "Under Review", "Verified", "Flagged"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["projectId", "workRecordId", "builderId", "contractorId", "workerId", "submittedByUid", "sourceType", "caption", "reviewStatus", "createdAt", "updatedAt"]
+    },
+    "PaymentRecord": {
+      "title": "PaymentRecord",
+      "description": "Worker wage transaction linked to Razorpay order/payment IDs with terminal immutability.",
+      "type": "object",
+      "properties": {
+        "internalPaymentId": { "type": "string", "minLength": 4, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "razorpayOrderId": { "type": "string", "maxLength": 80 },
+        "razorpayPaymentId": { "type": "string", "maxLength": 80 },
+        "workerId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "contractorId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contractorName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "builderId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "workRecordId": { "type": "string", "maxLength": 128 },
+        "amountInr": { "type": "number" },
+        "currency": { "type": "string", "enum": ["INR"] },
+        "status": { "type": "string", "enum": ["Created", "Pending", "Processing", "Successful", "Failed", "Refunded", "Under Review"] },
+        "transactionReference": { "type": "string", "maxLength": 120 },
+        "verificationHash": { "type": "string", "maxLength": 80 },
+        "routeMode": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["internalPaymentId", "workerId", "workerName", "contractorId", "contractorName", "builderId", "projectId", "projectName", "amountInr", "currency", "status", "createdAt", "updatedAt"]
+    },
+    "PaymentEvent": {
+      "title": "PaymentEvent",
+      "description": "Append-only payment audit trail event.",
+      "type": "object",
+      "properties": {
+        "paymentId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workerId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contractorId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "builderId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorUid": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "eventType": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "statusAfter": { "type": "string", "enum": ["Created", "Pending", "Processing", "Successful", "Failed", "Refunded", "Under Review"] },
+        "details": { "type": "string", "minLength": 2, "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["paymentId", "workerId", "contractorId", "builderId", "actorUid", "eventType", "statusAfter", "details", "createdAt"]
+    },
+    "Dispute": {
+      "title": "Dispute",
+      "description": "Wage, attendance, or work record dispute mediated by Agnes and escalated for human review.",
+      "type": "object",
+      "properties": {
+        "projectId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "builderId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "contractorId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workerId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "raisedByUid": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "raisedByName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "category": { "type": "string", "enum": ["Unpaid Wages", "Attendance Mismatch", "Work Proof Conflict", "Other"] },
+        "title": { "type": "string", "minLength": 3, "maxLength": 160 },
+        "description": { "type": "string", "minLength": 5, "maxLength": 1500 },
+        "disputedAmountInr": { "type": "number" },
+        "status": { "type": "string", "enum": ["Open", "Agnes Mediating", "Human Review Required", "Resolved"] },
+        "contractorResponse": { "type": "string", "maxLength": 1000 },
+        "agnesSummary": { "type": "string", "maxLength": 1500 },
+        "agnesRecommendation": { "type": "string", "maxLength": 1000 },
+        "requiresHumanReview": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["projectId", "projectName", "builderId", "contractorId", "workerId", "raisedByUid", "raisedByName", "category", "title", "description", "disputedAmountInr", "status", "requiresHumanReview", "createdAt", "updatedAt"]
+    },
+    "VerificationRecord": {
+      "title": "VerificationRecord",
+      "description": "Worker identity verification record without raw identity numbers or OTP storage.",
+      "type": "object",
+      "properties": {
+        "workerId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workerName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "contractorId": { "type": "string", "maxLength": 128 },
+        "documentType": { "type": "string", "enum": ["Aadhaar (eKYC Ref)", "Voter ID", "e-Shram Card", "PAN"] },
+        "maskedLast4": { "type": "string", "minLength": 4, "maxLength": 4, "pattern": "^[0-9]{4}$" },
+        "verificationMode": { "type": "string", "enum": ["dev_mock_otp", "authorized_provider", "agnes_vision_assisted"] },
+        "status": { "type": "string", "enum": ["Pending", "Under Review", "Verified", "Rejected"] },
+        "agnesVisionNote": { "type": "string", "maxLength": 1000 },
+        "reviewerNote": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workerId", "workerName", "documentType", "maskedLast4", "verificationMode", "status", "createdAt", "updatedAt"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Targeted user notification for assignments, payments, disputes, and Agnes alerts.",
+      "type": "object",
+      "properties": {
+        "recipientId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 2, "maxLength": 140 },
+        "body": { "type": "string", "minLength": 2, "maxLength": 500 },
+        "category": { "type": "string", "enum": ["Payment", "Attendance", "Dispute", "Verification", "Agnes"] },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["recipientId", "senderId", "title", "body", "category", "read", "createdAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "Direct operational message between Builder, Contractor, and Worker.",
+      "type": "object",
+      "properties": {
+        "projectId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "senderRole": { "type": "string", "enum": ["builder", "contractor", "worker"] },
+        "recipientId": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientName": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["projectId", "senderId", "senderName", "senderRole", "recipientId", "recipientName", "body", "createdAt"]
+    },
+    "AgnesCase": {
+      "title": "AgnesCase",
+      "description": "Agnes moderation or mediation case linking evidence records and human-review status.",
+      "type": "object",
+      "properties": {
+        "projectId": { "type": "string", "maxLength": 128 },
+        "builderId": { "type": "string", "maxLength": 128 },
+        "contractorId": { "type": "string", "maxLength": 128 },
+        "workerId": { "type": "string", "maxLength": 128 },
+        "createdByUid": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "caseType": { "type": "string", "enum": ["Moderation", "Mediation", "Vision"] },
+        "riskLevel": { "type": "string", "enum": ["Low", "Medium", "High", "Critical"] },
+        "category": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "summary": { "type": "string", "minLength": 4, "maxLength": 1500 },
+        "recommendedAction": { "type": "string", "minLength": 4, "maxLength": 1000 },
+        "requiresHumanReview": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["Open", "Under Human Review", "Closed"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["createdByUid", "caseType", "riskLevel", "category", "summary", "recommendedAction", "requiresHumanReview", "status", "createdAt", "updatedAt"]
+    },
+    "AgnesAuditLog": {
+      "title": "AgnesAuditLog",
+      "description": "Append-only audit trail of Agnes automated classifications and escalations.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string", "minLength": 4, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "builderId": { "type": "string", "maxLength": 128 },
+        "contractorId": { "type": "string", "maxLength": 128 },
+        "workerId": { "type": "string", "maxLength": 128 },
+        "actionType": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "summary": { "type": "string", "minLength": 2, "maxLength": 800 },
+        "requiresHumanReview": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorUid", "actionType", "summary", "requiresHumanReview", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserAccount" },
+      "description": "Authenticated user role profile (non-PII)."
+    },
+    "/users/{userId}/private/{privateId}": {
+      "schema": { "$ref": "#/entities/UserPrivatePii" },
+      "description": "Owner-isolated PII contact and disbursement metadata."
+    },
+    "/builders/{builderId}": {
+      "schema": { "$ref": "#/entities/BuilderProfile" },
+      "description": "Builder organizational directory profiles."
+    },
+    "/contractors/{contractorId}": {
+      "schema": { "$ref": "#/entities/ContractorProfile" },
+      "description": "Contractor workforce management profiles."
+    },
+    "/workers/{workerId}": {
+      "schema": { "$ref": "#/entities/WorkerProfile" },
+      "description": "Worker trade, daily rate, and verification status profiles."
+    },
+    "/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/Project" },
+      "description": "Construction projects owned by builders."
+    },
+    "/siteAssignments/{assignmentId}": {
+      "schema": { "$ref": "#/entities/SiteAssignment" },
+      "description": "Project-contractor-worker assignment links."
+    },
+    "/attendance/{attendanceId}": {
+      "schema": { "$ref": "#/entities/AttendanceRecord" },
+      "description": "Daily attendance records with OTP confirmation and lock protection."
+    },
+    "/workRecords/{workRecordId}": {
+      "schema": { "$ref": "#/entities/WorkRecord" },
+      "description": "Submitted work completion records with builder review."
+    },
+    "/workProofs/{proofId}": {
+      "schema": { "$ref": "#/entities/WorkProof" },
+      "description": "Evidence metadata and Agnes Vision inspection notes."
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/PaymentRecord" },
+      "description": "Wage payment transactions reconciled via Razorpay."
+    },
+    "/paymentEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/PaymentEvent" },
+      "description": "Append-only payment audit events."
+    },
+    "/disputes/{disputeId}": {
+      "schema": { "$ref": "#/entities/Dispute" },
+      "description": "Wage, attendance, and work proof disputes."
+    },
+    "/verificationRecords/{verificationId}": {
+      "schema": { "$ref": "#/entities/VerificationRecord" },
+      "description": "Worker identity verification requests and status history."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "User-scoped notifications."
+    },
+    "/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Builder-Contractor-Worker direct communication messages."
+    },
+    "/agnesCases/{caseId}": {
+      "schema": { "$ref": "#/entities/AgnesCase" },
+      "description": "Agnes moderation, mediation, and vision review cases."
+    },
+    "/agnesAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AgnesAuditLog" },
+      "description": "Append-only audit logs of Agnes oversight actions."
+    }
+  }
+}

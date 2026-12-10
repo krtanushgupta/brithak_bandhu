@@ -1,0 +1,1029 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Pillar 0: Global Default-Deny Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Global Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && (
+        request.auth.token.email_verified == true ||
+        (request.auth.token.phone_number is string && request.auth.token.phone_number.size() > 0)
+      );
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser() && (
+        request.auth.token.email == 'tejalight234@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOptionalId(val) {
+      return val is string && (val.size() == 0 || (val.size() <= 128 && val.matches('^[a-zA-Z0-9_\\-]+$')));
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isStringBounded(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isIdListBounded(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 128));
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUserAccount(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'accountType', 'verificationStatus', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'accountType', 'organization', 'trade', 'verificationStatus', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && isStringBounded(data.displayName, 1, 100)
+        && data.accountType in ['builder', 'contractor', 'worker']
+        && (!('organization' in data) || isStringBounded(data.organization, 0, 120))
+        && (!('trade' in data) || isStringBounded(data.trade, 0, 80))
+        && data.verificationStatus in ['Pending', 'Under Review', 'Verified', 'Rejected']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivatePii(data) {
+      return data.keys().hasAll(['uid', 'email', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'phone', 'phoneVerified', 'phoneVerifiedAt', 'phoneVerificationAttestation', 'address', 'razorpayLinkedAccountId', 'updatedAt'])
+        && isValidId(data.uid)
+        && isStringBounded(data.email, 0, 160)
+        && (!('phone' in data) || isStringBounded(data.phone, 0, 24))
+        && (!('phoneVerified' in data) || data.phoneVerified is bool)
+        && (!('phoneVerifiedAt' in data) || isStringBounded(data.phoneVerifiedAt, 0, 40))
+        && (!('phoneVerificationAttestation' in data) || isStringBounded(data.phoneVerificationAttestation, 0, 64))
+        && (
+          !('phoneVerified' in data) ||
+          data.phoneVerified == false ||
+          (
+            'phone' in data &&
+            isStringBounded(data.phone, 8, 24) &&
+            'phoneVerificationAttestation' in data &&
+            data.phoneVerificationAttestation is string &&
+            data.phoneVerificationAttestation.matches('^bbpv_[a-f0-9]{48}$')
+          )
+        )
+        && (!('address' in data) || isStringBounded(data.address, 0, 240))
+        && (!('razorpayLinkedAccountId' in data) || isStringBounded(data.razorpayLinkedAccountId, 0, 64))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidBuilderProfile(data) {
+      return data.keys().hasAll(['userId', 'displayName', 'companyName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'displayName', 'companyName', 'city', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && isStringBounded(data.displayName, 1, 100)
+        && isStringBounded(data.companyName, 1, 120)
+        && (!('city' in data) || isStringBounded(data.city, 0, 80))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidContractorProfile(data) {
+      return data.keys().hasAll(['userId', 'createdByUid', 'builderId', 'displayName', 'firmName', 'isOpenForAssignment', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'createdByUid', 'builderId', 'displayName', 'firmName', 'specialization', 'isOpenForAssignment', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && isValidId(data.createdByUid)
+        && isOptionalId(data.builderId)
+        && isStringBounded(data.displayName, 1, 100)
+        && isStringBounded(data.firmName, 1, 120)
+        && (!('specialization' in data) || isStringBounded(data.specialization, 0, 100))
+        && data.isOpenForAssignment is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkerProfile(data) {
+      return data.keys().hasAll(['userId', 'createdByUid', 'contractorId', 'builderId', 'displayName', 'trade', 'dailyWageInr', 'verificationStatus', 'isOpenForAssignment', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'createdByUid', 'contractorId', 'builderId', 'displayName', 'trade', 'dailyWageInr', 'verificationStatus', 'isOpenForAssignment', 'createdAt', 'updatedAt'])
+        && isValidId(data.userId)
+        && isValidId(data.createdByUid)
+        && isOptionalId(data.contractorId)
+        && isOptionalId(data.builderId)
+        && isStringBounded(data.displayName, 1, 100)
+        && isStringBounded(data.trade, 1, 80)
+        && data.dailyWageInr is number && data.dailyWageInr >= 100 && data.dailyWageInr <= 50000
+        && data.verificationStatus in ['Pending', 'Under Review', 'Verified', 'Rejected']
+        && data.isOpenForAssignment is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProject(data) {
+      return data.keys().hasAll(['builderId', 'builderName', 'name', 'siteLocation', 'siteCode', 'budgetInr', 'progressPercent', 'status', 'contractorIds', 'workerIds', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['builderId', 'builderName', 'name', 'siteLocation', 'siteCode', 'budgetInr', 'progressPercent', 'status', 'contractorIds', 'workerIds', 'createdAt', 'updatedAt'])
+        && isValidId(data.builderId)
+        && isStringBounded(data.builderName, 1, 100)
+        && isStringBounded(data.name, 2, 140)
+        && isStringBounded(data.siteLocation, 2, 200)
+        && isStringBounded(data.siteCode, 2, 40)
+        && data.budgetInr is number && data.budgetInr >= 0 && data.budgetInr <= 10000000000
+        && data.progressPercent is number && data.progressPercent >= 0 && data.progressPercent <= 100
+        && data.status in ['Active', 'On Hold', 'Completed']
+        && isIdListBounded(data.contractorIds, 25)
+        && isIdListBounded(data.workerIds, 100)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSiteAssignment(data) {
+      return data.keys().hasAll(['projectId', 'projectName', 'builderId', 'contractorId', 'contractorName', 'workerId', 'workerName', 'trade', 'dailyWageInr', 'workerAcknowledged', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['projectId', 'projectName', 'builderId', 'contractorId', 'contractorName', 'workerId', 'workerName', 'trade', 'dailyWageInr', 'workerAcknowledged', 'status', 'createdAt', 'updatedAt'])
+        && isValidId(data.projectId)
+        && isStringBounded(data.projectName, 1, 140)
+        && isValidId(data.builderId)
+        && isValidId(data.contractorId)
+        && isStringBounded(data.contractorName, 1, 100)
+        && isValidId(data.workerId)
+        && isStringBounded(data.workerName, 1, 100)
+        && isStringBounded(data.trade, 1, 80)
+        && data.dailyWageInr is number && data.dailyWageInr >= 100 && data.dailyWageInr <= 50000
+        && data.workerAcknowledged is bool
+        && data.status in ['Assigned', 'Active', 'Completed']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAttendance(data) {
+      return data.keys().hasAll(['projectId', 'projectName', 'assignmentId', 'builderId', 'contractorId', 'workerId', 'workerName', 'dateKey', 'shiftType', 'wageEarnedInr', 'status', 'workerAcknowledged', 'otpVerified', 'evidenceSource', 'locked', 'recordedByUid', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['projectId', 'projectName', 'assignmentId', 'builderId', 'contractorId', 'workerId', 'workerName', 'dateKey', 'shiftType', 'wageEarnedInr', 'status', 'workerAcknowledged', 'otpVerified', 'otpAttestationHash', 'gpsCoords', 'evidenceSource', 'locked', 'recordedByUid', 'createdAt', 'updatedAt'])
+        && isValidId(data.projectId)
+        && isStringBounded(data.projectName, 1, 140)
+        && isValidId(data.assignmentId)
+        && isValidId(data.builderId)
+        && isValidId(data.contractorId)
+        && isValidId(data.workerId)
+        && isStringBounded(data.workerName, 1, 100)
+        && isStringBounded(data.dateKey, 8, 20)
+        && data.shiftType in ['Full Day', 'Half Day', 'Overtime']
+        && data.wageEarnedInr is number && data.wageEarnedInr >= 0 && data.wageEarnedInr <= 100000
+        && data.status in ['Marked', 'OTP Confirmed', 'Verified', 'Flagged']
+        && data.workerAcknowledged is bool
+        && data.otpVerified is bool
+        && (!('otpAttestationHash' in data) || isStringBounded(data.otpAttestationHash, 0, 64))
+        && (!('gpsCoords' in data) || isStringBounded(data.gpsCoords, 0, 80))
+        && data.evidenceSource in ['Worker', 'Contractor', 'Builder', 'Agnes', 'Site Proof']
+        && data.locked is bool
+        && isValidId(data.recordedByUid)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkRecord(data) {
+      return data.keys().hasAll(['projectId', 'projectName', 'assignmentId', 'builderId', 'contractorId', 'workerId', 'workerName', 'taskTitle', 'workSummary', 'dateKey', 'agreedWageInr', 'builderReviewStatus', 'workerAcknowledged', 'otpVerified', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['projectId', 'projectName', 'assignmentId', 'builderId', 'contractorId', 'workerId', 'workerName', 'taskTitle', 'workSummary', 'dateKey', 'agreedWageInr', 'builderReviewStatus', 'workerAcknowledged', 'otpVerified', 'discrepancyNote', 'createdAt', 'updatedAt'])
+        && isValidId(data.projectId)
+        && isStringBounded(data.projectName, 1, 140)
+        && isValidId(data.assignmentId)
+        && isValidId(data.builderId)
+        && isValidId(data.contractorId)
+        && isValidId(data.workerId)
+        && isStringBounded(data.workerName, 1, 100)
+        && isStringBounded(data.taskTitle, 2, 160)
+        && isStringBounded(data.workSummary, 2, 800)
+        && isStringBounded(data.dateKey, 8, 20)
+        && data.agreedWageInr is number && data.agreedWageInr >= 0 && data.agreedWageInr <= 500000
+        && data.builderReviewStatus in ['Pending', 'Approved', 'Flagged']
+        && data.workerAcknowledged is bool
+        && data.otpVerified is bool
+        && (!('discrepancyNote' in data) || isStringBounded(data.discrepancyNote, 0, 400))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkProof(data) {
+      return data.keys().hasAll(['projectId', 'workRecordId', 'builderId', 'contractorId', 'workerId', 'submittedByUid', 'sourceType', 'caption', 'reviewStatus', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['projectId', 'workRecordId', 'builderId', 'contractorId', 'workerId', 'submittedByUid', 'sourceType', 'caption', 'gpsCoords', 'agnesVisionSummary', 'reviewStatus', 'createdAt', 'updatedAt'])
+        && isValidId(data.projectId)
+        && isValidId(data.workRecordId)
+        && isValidId(data.builderId)
+        && isValidId(data.contractorId)
+        && isValidId(data.workerId)
+        && isValidId(data.submittedByUid)
+        && data.sourceType in ['Worker', 'Contractor', 'Builder', 'Agnes', 'CCTV/Site']
+        && isStringBounded(data.caption, 2, 300)
+        && (!('gpsCoords' in data) || isStringBounded(data.gpsCoords, 0, 80))
+        && (!('agnesVisionSummary' in data) || isStringBounded(data.agnesVisionSummary, 0, 1000))
+        && data.reviewStatus in ['Pending', 'Under Review', 'Verified', 'Flagged']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPayment(data) {
+      return data.keys().hasAll(['internalPaymentId', 'workerId', 'workerName', 'contractorId', 'contractorName', 'builderId', 'projectId', 'projectName', 'amountInr', 'currency', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['internalPaymentId', 'razorpayOrderId', 'razorpayPaymentId', 'workerId', 'workerName', 'contractorId', 'contractorName', 'builderId', 'projectId', 'projectName', 'workRecordId', 'amountInr', 'currency', 'status', 'transactionReference', 'verificationHash', 'routeMode', 'createdAt', 'updatedAt'])
+        && isValidId(data.internalPaymentId)
+        && (!('razorpayOrderId' in data) || isStringBounded(data.razorpayOrderId, 0, 80))
+        && (!('razorpayPaymentId' in data) || isStringBounded(data.razorpayPaymentId, 0, 80))
+        && isValidId(data.workerId)
+        && isStringBounded(data.workerName, 1, 100)
+        && isValidId(data.contractorId)
+        && isStringBounded(data.contractorName, 1, 100)
+        && isValidId(data.builderId)
+        && isValidId(data.projectId)
+        && isStringBounded(data.projectName, 1, 140)
+        && (!('workRecordId' in data) || isOptionalId(data.workRecordId))
+        && data.amountInr is number && data.amountInr >= 1 && data.amountInr <= 500000
+        && data.currency == 'INR'
+        && data.status in ['Created', 'Pending', 'Processing', 'Successful', 'Failed', 'Refunded', 'Under Review']
+        && (!('transactionReference' in data) || isStringBounded(data.transactionReference, 0, 120))
+        && (!('verificationHash' in data) || isStringBounded(data.verificationHash, 0, 80))
+        && (!('routeMode' in data) || isStringBounded(data.routeMode, 0, 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPaymentEvent(data) {
+      return data.keys().hasAll(['paymentId', 'workerId', 'contractorId', 'builderId', 'actorUid', 'eventType', 'statusAfter', 'details', 'createdAt'])
+        && data.keys().hasOnly(['paymentId', 'workerId', 'contractorId', 'builderId', 'actorUid', 'eventType', 'statusAfter', 'details', 'createdAt'])
+        && isValidId(data.paymentId)
+        && isValidId(data.workerId)
+        && isValidId(data.contractorId)
+        && isValidId(data.builderId)
+        && isValidId(data.actorUid)
+        && isStringBounded(data.eventType, 2, 64)
+        && data.statusAfter in ['Created', 'Pending', 'Processing', 'Successful', 'Failed', 'Refunded', 'Under Review']
+        && isStringBounded(data.details, 2, 500)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidDispute(data) {
+      return data.keys().hasAll(['projectId', 'projectName', 'builderId', 'contractorId', 'workerId', 'raisedByUid', 'raisedByName', 'category', 'title', 'description', 'disputedAmountInr', 'status', 'requiresHumanReview', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['projectId', 'projectName', 'builderId', 'contractorId', 'workerId', 'raisedByUid', 'raisedByName', 'category', 'title', 'description', 'disputedAmountInr', 'status', 'contractorResponse', 'agnesSummary', 'agnesRecommendation', 'requiresHumanReview', 'createdAt', 'updatedAt'])
+        && isValidId(data.projectId)
+        && isStringBounded(data.projectName, 1, 140)
+        && isValidId(data.builderId)
+        && isValidId(data.contractorId)
+        && isValidId(data.workerId)
+        && isValidId(data.raisedByUid)
+        && isStringBounded(data.raisedByName, 1, 100)
+        && data.category in ['Unpaid Wages', 'Attendance Mismatch', 'Work Proof Conflict', 'Other']
+        && isStringBounded(data.title, 3, 160)
+        && isStringBounded(data.description, 5, 1500)
+        && data.disputedAmountInr is number && data.disputedAmountInr >= 0 && data.disputedAmountInr <= 500000
+        && data.status in ['Open', 'Agnes Mediating', 'Human Review Required', 'Resolved']
+        && (!('contractorResponse' in data) || isStringBounded(data.contractorResponse, 0, 1000))
+        && (!('agnesSummary' in data) || isStringBounded(data.agnesSummary, 0, 1500))
+        && (!('agnesRecommendation' in data) || isStringBounded(data.agnesRecommendation, 0, 1000))
+        && data.requiresHumanReview is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVerificationRecord(data) {
+      return data.keys().hasAll(['workerId', 'workerName', 'documentType', 'maskedLast4', 'verificationMode', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['workerId', 'workerName', 'contractorId', 'documentType', 'maskedLast4', 'verificationMode', 'status', 'agnesVisionNote', 'reviewerNote', 'createdAt', 'updatedAt'])
+        && isValidId(data.workerId)
+        && isStringBounded(data.workerName, 1, 100)
+        && (!('contractorId' in data) || isOptionalId(data.contractorId))
+        && data.documentType in ['Aadhaar (eKYC Ref)', 'Voter ID', 'e-Shram Card', 'PAN']
+        && data.maskedLast4 is string && data.maskedLast4.size() == 4 && data.maskedLast4.matches('^[0-9]{4}$')
+        && data.verificationMode in ['dev_mock_otp', 'authorized_provider', 'agnes_vision_assisted']
+        && data.status in ['Pending', 'Under Review', 'Verified', 'Rejected']
+        && (!('agnesVisionNote' in data) || isStringBounded(data.agnesVisionNote, 0, 1000))
+        && (!('reviewerNote' in data) || isStringBounded(data.reviewerNote, 0, 500))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotification(data) {
+      return data.keys().hasAll(['recipientId', 'senderId', 'title', 'body', 'category', 'read', 'createdAt'])
+        && data.keys().hasOnly(['recipientId', 'senderId', 'title', 'body', 'category', 'read', 'createdAt'])
+        && isValidId(data.recipientId)
+        && isValidId(data.senderId)
+        && isStringBounded(data.title, 2, 140)
+        && isStringBounded(data.body, 2, 500)
+        && data.category in ['Payment', 'Attendance', 'Dispute', 'Verification', 'Agnes']
+        && data.read is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidMessage(data) {
+      return data.keys().hasAll(['projectId', 'senderId', 'senderName', 'senderRole', 'recipientId', 'recipientName', 'body', 'createdAt'])
+        && data.keys().hasOnly(['projectId', 'senderId', 'senderName', 'senderRole', 'recipientId', 'recipientName', 'body', 'createdAt'])
+        && isValidId(data.projectId)
+        && isValidId(data.senderId)
+        && isStringBounded(data.senderName, 1, 100)
+        && data.senderRole in ['builder', 'contractor', 'worker']
+        && isValidId(data.recipientId)
+        && isStringBounded(data.recipientName, 1, 100)
+        && isStringBounded(data.body, 1, 1000)
+        && data.createdAt is timestamp;
+    }
+
+    function isValidAgnesCase(data) {
+      return data.keys().hasAll(['createdByUid', 'caseType', 'riskLevel', 'category', 'summary', 'recommendedAction', 'requiresHumanReview', 'status', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['projectId', 'builderId', 'contractorId', 'workerId', 'createdByUid', 'caseType', 'riskLevel', 'category', 'summary', 'recommendedAction', 'requiresHumanReview', 'status', 'createdAt', 'updatedAt'])
+        && (!('projectId' in data) || isOptionalId(data.projectId))
+        && (!('builderId' in data) || isOptionalId(data.builderId))
+        && (!('contractorId' in data) || isOptionalId(data.contractorId))
+        && (!('workerId' in data) || isOptionalId(data.workerId))
+        && isValidId(data.createdByUid)
+        && data.caseType in ['Moderation', 'Mediation', 'Vision']
+        && data.riskLevel in ['Low', 'Medium', 'High', 'Critical']
+        && isStringBounded(data.category, 2, 120)
+        && isStringBounded(data.summary, 4, 1500)
+        && isStringBounded(data.recommendedAction, 4, 1000)
+        && data.requiresHumanReview is bool
+        && data.status in ['Open', 'Under Human Review', 'Closed']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgnesAuditLog(data) {
+      return data.keys().hasAll(['actorUid', 'actionType', 'summary', 'requiresHumanReview', 'createdAt'])
+        && data.keys().hasOnly(['actorUid', 'builderId', 'contractorId', 'workerId', 'actionType', 'summary', 'requiresHumanReview', 'createdAt'])
+        && isValidId(data.actorUid)
+        && (!('builderId' in data) || isOptionalId(data.builderId))
+        && (!('contractorId' in data) || isOptionalId(data.contractorId))
+        && (!('workerId' in data) || isOptionalId(data.workerId))
+        && isStringBounded(data.actionType, 2, 80)
+        && isStringBounded(data.summary, 2, 800)
+        && data.requiresHumanReview is bool
+        && data.createdAt is timestamp;
+    }
+
+    // --- Collection Rules ---
+
+    // Admins (strictly read-only for self-check, no client self-promotion)
+    match /admins/{adminId} {
+      allow get: if isSignedIn() && isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list, create, update, delete: if false;
+    }
+
+    // Users (Owner-only account record; accountType locked immutable after create unless admin)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserAccount(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().verificationStatus == 'Pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && isValidUserAccount(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isOwner(userId)
+            && incoming().accountType == existing().accountType
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'organization', 'trade', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+
+      // Pillar 6: Strictly Isolated Private PII Subcollection
+      match /private/{privateId} {
+        allow get: if isSignedIn() && isValidId(userId) && isValidId(privateId) && (isOwner(userId) || isAdmin());
+        allow list: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow create: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(privateId)
+          && isOwner(userId)
+          && isValidUserPrivatePii(incoming())
+          && incoming().uid == request.auth.uid
+          && incoming().updatedAt == request.time;
+        allow update: if isVerifiedUser()
+          && isValidId(userId)
+          && isValidId(privateId)
+          && isValidUserPrivatePii(incoming())
+          && incoming().uid == existing().uid
+          && incoming().updatedAt == request.time
+          && (
+            isAdmin() ||
+            (isOwner(userId) && incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phone', 'phoneVerified', 'phoneVerifiedAt', 'phoneVerificationAttestation', 'address', 'razorpayLinkedAccountId', 'updatedAt']))
+          );
+        allow delete: if false;
+      }
+    }
+
+    // Builders directory (non-PII)
+    match /builders/{builderId} {
+      allow get: if isSignedIn() && isValidId(builderId) && (resource.data.userId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if isVerifiedUser()
+        && isValidId(builderId)
+        && isOwner(builderId)
+        && isValidBuilderProfile(incoming())
+        && incoming().userId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(builderId)
+        && isValidBuilderProfile(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (isOwner(builderId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'companyName', 'city', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // Contractors directory (non-PII)
+    match /contractors/{contractorId} {
+      allow get: if isSignedIn() && isValidId(contractorId) && (
+        resource.data.userId == request.auth.uid ||
+        resource.data.builderId == request.auth.uid ||
+        resource.data.createdByUid == request.auth.uid ||
+        resource.data.isOpenForAssignment == true ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.userId == request.auth.uid ||
+        resource.data.builderId == request.auth.uid ||
+        resource.data.createdByUid == request.auth.uid ||
+        resource.data.isOpenForAssignment == true ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(contractorId)
+        && isValidContractorProfile(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && (incoming().userId == request.auth.uid || incoming().builderId == request.auth.uid || isAdmin())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(contractorId)
+        && isValidContractorProfile(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'firmName', 'specialization', 'isOpenForAssignment', 'updatedAt'])) ||
+          (existing().isOpenForAssignment == true && incoming().builderId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['builderId', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // Workers directory (non-PII)
+    match /workers/{workerId} {
+      allow get: if isSignedIn() && isValidId(workerId) && (
+        resource.data.userId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.builderId == request.auth.uid ||
+        resource.data.createdByUid == request.auth.uid ||
+        resource.data.isOpenForAssignment == true ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.userId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.builderId == request.auth.uid ||
+        resource.data.createdByUid == request.auth.uid ||
+        resource.data.isOpenForAssignment == true ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(workerId)
+        && isValidWorkerProfile(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && (incoming().userId == request.auth.uid || incoming().contractorId == request.auth.uid || isAdmin())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(workerId)
+        && isValidWorkerProfile(incoming())
+        && incoming().userId == existing().userId
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().userId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'trade', 'dailyWageInr', 'isOpenForAssignment', 'updatedAt'])) ||
+          ((existing().contractorId == request.auth.uid || existing().isOpenForAssignment == true) && incoming().contractorId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['contractorId', 'builderId', 'dailyWageInr', 'updatedAt'])) ||
+          (existing().userId == request.auth.uid && incoming().verificationStatus == 'Under Review' && existing().verificationStatus == 'Pending' && incoming().diff(existing()).affectedKeys().hasOnly(['verificationStatus', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // Projects (Builder owned, Contractor & Worker participants scoped)
+    match /projects/{projectId} {
+      allow get: if isSignedIn() && isValidId(projectId) && (
+        resource.data.builderId == request.auth.uid ||
+        request.auth.uid in resource.data.contractorIds ||
+        request.auth.uid in resource.data.workerIds ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.builderId == request.auth.uid ||
+        request.auth.uid in resource.data.contractorIds ||
+        request.auth.uid in resource.data.workerIds ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(projectId)
+        && isValidProject(incoming())
+        && (incoming().builderId == request.auth.uid || isAdmin())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(projectId)
+        && isValidProject(incoming())
+        && incoming().builderId == existing().builderId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().builderId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'siteLocation', 'budgetInr', 'progressPercent', 'status', 'contractorIds', 'workerIds', 'updatedAt'])) ||
+          (request.auth.uid in existing().contractorIds && incoming().diff(existing()).affectedKeys().hasOnly(['workerIds', 'progressPercent', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // Site Assignments
+    match /siteAssignments/{assignmentId} {
+      allow get: if isSignedIn() && isValidId(assignmentId) && (
+        resource.data.builderId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.workerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.builderId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.workerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(assignmentId)
+        && isValidSiteAssignment(incoming())
+        && (incoming().contractorId == request.auth.uid || incoming().builderId == request.auth.uid || isAdmin())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/projects/$(incoming().projectId));
+      allow update: if isVerifiedUser()
+        && isValidId(assignmentId)
+        && isValidSiteAssignment(incoming())
+        && incoming().projectId == existing().projectId
+        && incoming().builderId == existing().builderId
+        && incoming().contractorId == existing().contractorId
+        && incoming().workerId == existing().workerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status != 'Completed'
+        && (
+          isAdmin() ||
+          (existing().workerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['workerAcknowledged', 'status', 'updatedAt'])) ||
+          ((existing().contractorId == request.auth.uid || existing().builderId == request.auth.uid) && incoming().diff(existing()).affectedKeys().hasOnly(['dailyWageInr', 'status', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // Attendance (Immutable once locked == true or status == 'Verified'; contractor cannot forge OTP verification)
+    match /attendance/{attendanceId} {
+      allow get: if isSignedIn() && isValidId(attendanceId) && (
+        resource.data.builderId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.workerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.builderId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.workerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(attendanceId)
+        && isValidAttendance(incoming())
+        && incoming().recordedByUid == request.auth.uid
+        && (incoming().contractorId == request.auth.uid || incoming().workerId == request.auth.uid || incoming().builderId == request.auth.uid || isAdmin())
+        // Attendance must ALWAYS start unverified, unlocked, and Marked (prevents OTP bypass on create)
+        && incoming().otpVerified == false
+        && incoming().locked == false
+        && incoming().status == 'Marked'
+        && (!('otpAttestationHash' in incoming()) || incoming().otpAttestationHash == '')
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/projects/$(incoming().projectId))
+        && exists(/databases/$(database)/documents/siteAssignments/$(incoming().assignmentId))
+        && get(/databases/$(database)/documents/siteAssignments/$(incoming().assignmentId)).data.projectId == incoming().projectId
+        && get(/databases/$(database)/documents/siteAssignments/$(incoming().assignmentId)).data.workerId == incoming().workerId
+        && get(/databases/$(database)/documents/siteAssignments/$(incoming().assignmentId)).data.contractorId == incoming().contractorId;
+      allow update: if isVerifiedUser()
+        && isValidId(attendanceId)
+        && isValidAttendance(incoming())
+        && incoming().projectId == existing().projectId
+        && incoming().assignmentId == existing().assignmentId
+        && incoming().workerId == existing().workerId
+        && incoming().contractorId == existing().contractorId
+        && incoming().builderId == existing().builderId
+        && incoming().dateKey == existing().dateKey
+        && incoming().shiftType == existing().shiftType
+        && incoming().wageEarnedInr == existing().wageEarnedInr
+        && incoming().recordedByUid == existing().recordedByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          // Terminal lock: verified/locked attendance cannot be modified
+          (
+            existing().locked == false && existing().status != 'Verified' && (
+              // Worker-only: simple shift acknowledgement (without touching OTP fields or status)
+              (
+                existing().workerId == request.auth.uid
+                && incoming().workerAcknowledged == true
+                && incoming().diff(existing()).affectedKeys().hasOnly(['workerAcknowledged', 'gpsCoords', 'updatedAt'])
+              ) ||
+              // Worker-only: single-use transition from Marked -> OTP Confirmed with structured server attestation token
+              (
+                existing().workerId == request.auth.uid
+                && existing().otpVerified == false
+                && existing().status == 'Marked'
+                && incoming().otpVerified == true
+                && incoming().workerAcknowledged == true
+                && incoming().status == 'OTP Confirmed'
+                && incoming().otpAttestationHash is string
+                && incoming().otpAttestationHash.matches('^bbatt_[a-f0-9]{48}$')
+                && incoming().diff(existing()).affectedKeys().hasOnly(['workerAcknowledged', 'otpVerified', 'otpAttestationHash', 'status', 'gpsCoords', 'updatedAt'])
+              ) ||
+              // Builder-only: finalize & lock ('Verified') or flag ('Flagged'); cannot alter OTP fields
+              (
+                existing().builderId == request.auth.uid
+                && incoming().status in ['Verified', 'Flagged']
+                && incoming().locked == (incoming().status == 'Verified')
+                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'locked', 'updatedAt'])
+              )
+            )
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Work Records
+    match /workRecords/{workRecordId} {
+      allow get: if isSignedIn() && isValidId(workRecordId) && (
+        resource.data.builderId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.workerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.builderId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.workerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(workRecordId)
+        && isValidWorkRecord(incoming())
+        && (incoming().contractorId == request.auth.uid || incoming().builderId == request.auth.uid || isAdmin())
+        && incoming().otpVerified == false
+        && incoming().builderReviewStatus == 'Pending'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/projects/$(incoming().projectId));
+      allow update: if isVerifiedUser()
+        && isValidId(workRecordId)
+        && isValidWorkRecord(incoming())
+        && incoming().projectId == existing().projectId
+        && incoming().assignmentId == existing().assignmentId
+        && incoming().builderId == existing().builderId
+        && incoming().contractorId == existing().contractorId
+        && incoming().workerId == existing().workerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().builderId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['builderReviewStatus', 'discrepancyNote', 'updatedAt'])) ||
+          (existing().workerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['workerAcknowledged', 'updatedAt'])) ||
+          (existing().contractorId == request.auth.uid && existing().builderReviewStatus != 'Approved' && incoming().diff(existing()).affectedKeys().hasOnly(['workSummary', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // Work Proofs
+    match /workProofs/{proofId} {
+      allow get: if isSignedIn() && isValidId(proofId) && (
+        resource.data.builderId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.workerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.builderId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.workerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(proofId)
+        && isValidWorkProof(incoming())
+        && incoming().submittedByUid == request.auth.uid
+        && (incoming().contractorId == request.auth.uid || incoming().workerId == request.auth.uid || incoming().builderId == request.auth.uid || isAdmin())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(proofId)
+        && isValidWorkProof(incoming())
+        && incoming().projectId == existing().projectId
+        && incoming().submittedByUid == existing().submittedByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().builderId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['reviewStatus', 'updatedAt'])) ||
+          (existing().submittedByUid == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['agnesVisionSummary', 'reviewStatus', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // Payments (Terminal immutability for Successful and Refunded; never arbitrarily editable)
+    match /payments/{paymentId} {
+      allow get: if isSignedIn() && isValidId(paymentId) && (
+        resource.data.builderId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.workerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.builderId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.workerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(paymentId)
+        && isValidPayment(incoming())
+        && (incoming().contractorId == request.auth.uid || isAdmin())
+        && incoming().status in ['Created', 'Pending']
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/projects/$(incoming().projectId));
+      allow update: if isVerifiedUser()
+        && isValidId(paymentId)
+        && isValidPayment(incoming())
+        && incoming().internalPaymentId == existing().internalPaymentId
+        && incoming().workerId == existing().workerId
+        && incoming().contractorId == existing().contractorId
+        && incoming().builderId == existing().builderId
+        && incoming().projectId == existing().projectId
+        && incoming().amountInr == existing().amountInr
+        && incoming().currency == existing().currency
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            !(existing().status in ['Successful', 'Refunded']) && (
+              (
+                existing().contractorId == request.auth.uid
+                && (incoming().status != 'Successful' || ('verificationHash' in incoming() && incoming().verificationHash.size() >= 12))
+                && incoming().diff(existing()).affectedKeys().hasOnly(['razorpayOrderId', 'razorpayPaymentId', 'status', 'transactionReference', 'verificationHash', 'routeMode', 'updatedAt'])
+              ) ||
+              (
+                existing().builderId == request.auth.uid
+                && incoming().status == 'Under Review'
+                && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
+              )
+            )
+          )
+        );
+      allow delete: if false;
+    }
+
+    // Payment Events (Strictly Append-Only Audit Trail)
+    match /paymentEvents/{eventId} {
+      allow get: if isSignedIn() && isValidId(eventId) && (
+        resource.data.builderId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.workerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.builderId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.workerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(eventId)
+        && isValidPaymentEvent(incoming())
+        && incoming().actorUid == request.auth.uid
+        && (incoming().contractorId == request.auth.uid || incoming().builderId == request.auth.uid || incoming().workerId == request.auth.uid || isAdmin())
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Disputes
+    match /disputes/{disputeId} {
+      allow get: if isSignedIn() && isValidId(disputeId) && (
+        resource.data.builderId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.workerId == request.auth.uid ||
+        resource.data.raisedByUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.builderId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.workerId == request.auth.uid ||
+        resource.data.raisedByUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(disputeId)
+        && isValidDispute(incoming())
+        && incoming().raisedByUid == request.auth.uid
+        && (incoming().workerId == request.auth.uid || incoming().contractorId == request.auth.uid || incoming().builderId == request.auth.uid || isAdmin())
+        && incoming().status == 'Open'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(disputeId)
+        && isValidDispute(incoming())
+        && incoming().projectId == existing().projectId
+        && incoming().raisedByUid == existing().raisedByUid
+        && incoming().workerId == existing().workerId
+        && incoming().contractorId == existing().contractorId
+        && incoming().builderId == existing().builderId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && existing().status != 'Resolved'
+        && (
+          isAdmin() ||
+          (existing().contractorId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['contractorResponse', 'agnesSummary', 'agnesRecommendation', 'status', 'requiresHumanReview', 'updatedAt'])) ||
+          (existing().builderId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['agnesSummary', 'agnesRecommendation', 'status', 'requiresHumanReview', 'updatedAt'])) ||
+          (existing().workerId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['agnesSummary', 'agnesRecommendation', 'status', 'requiresHumanReview', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // Verification Records (Zero raw Aadhaar/OTP storage enforced by schema)
+    match /verificationRecords/{verificationId} {
+      allow get: if isSignedIn() && isValidId(verificationId) && (
+        resource.data.workerId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.workerId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(verificationId)
+        && isValidVerificationRecord(incoming())
+        && incoming().workerId == request.auth.uid
+        && incoming().status in ['Pending', 'Under Review']
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(verificationId)
+        && isValidVerificationRecord(incoming())
+        && incoming().workerId == existing().workerId
+        && incoming().maskedLast4 == existing().maskedLast4
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (existing().workerId == request.auth.uid && existing().status != 'Verified' && incoming().status in ['Pending', 'Under Review'] && incoming().diff(existing()).affectedKeys().hasOnly(['agnesVisionNote', 'status', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // Notifications
+    match /notifications/{notificationId} {
+      allow get: if isSignedIn() && isValidId(notificationId) && (
+        resource.data.recipientId == request.auth.uid ||
+        resource.data.senderId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.recipientId == request.auth.uid ||
+        resource.data.senderId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(notificationId)
+        && isValidNotification(incoming())
+        && incoming().senderId == request.auth.uid
+        && incoming().read == false
+        && incoming().createdAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(notificationId)
+        && isValidNotification(incoming())
+        && incoming().recipientId == existing().recipientId
+        && incoming().senderId == existing().senderId
+        && incoming().createdAt == existing().createdAt
+        && (isAdmin() || (existing().recipientId == request.auth.uid && incoming().diff(existing()).affectedKeys().hasOnly(['read'])));
+      allow delete: if false;
+    }
+
+    // Messages
+    match /messages/{messageId} {
+      allow get: if isSignedIn() && isValidId(messageId) && (
+        resource.data.senderId == request.auth.uid ||
+        resource.data.recipientId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.senderId == request.auth.uid ||
+        resource.data.recipientId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(messageId)
+        && isValidMessage(incoming())
+        && incoming().senderId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    // Agnes Cases
+    match /agnesCases/{caseId} {
+      allow get: if isSignedIn() && isValidId(caseId) && (
+        resource.data.createdByUid == request.auth.uid ||
+        resource.data.builderId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.workerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.createdByUid == request.auth.uid ||
+        resource.data.builderId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.workerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(caseId)
+        && isValidAgnesCase(incoming())
+        && incoming().createdByUid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(caseId)
+        && isValidAgnesCase(incoming())
+        && incoming().createdByUid == existing().createdByUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          ((existing().builderId == request.auth.uid || existing().createdByUid == request.auth.uid) && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // Agnes Audit Logs (Strictly Append-Only)
+    match /agnesAuditLogs/{logId} {
+      allow get: if isSignedIn() && isValidId(logId) && (
+        resource.data.actorUid == request.auth.uid ||
+        resource.data.builderId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.workerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.actorUid == request.auth.uid ||
+        resource.data.builderId == request.auth.uid ||
+        resource.data.contractorId == request.auth.uid ||
+        resource.data.workerId == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isVerifiedUser()
+        && isValidId(logId)
+        && isValidAgnesAuditLog(incoming())
+        && incoming().actorUid == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

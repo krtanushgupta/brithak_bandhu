@@ -1,0 +1,11 @@
+{
+  "name": "Bhritak Bandhu",
+  "description": "Unified digital platform connecting Builders, Contractors, and Workers with transparent attendance, Razorpay wage payments, identity verification, and Agnes hybrid AI moderation.",
+  "requestFramePermissions": [
+    "geolocation",
+    "camera"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
