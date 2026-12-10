@@ -358,7 +358,6 @@ apiRouter.post('/payments/create-order', async (req, res) => {
       workerId,
       projectId,
       workRecordId,
-      workerLinkedAccountId,
     } = req.body as Record<string, unknown>;
 
     if (
@@ -368,23 +367,62 @@ apiRouter.post('/payments/create-order', async (req, res) => {
       !/^[a-zA-Z0-9_-]{4,128}$/.test(workerId) ||
       typeof projectId !== 'string' ||
       !/^[a-zA-Z0-9_-]{4,128}$/.test(projectId) ||
+      typeof workRecordId !== 'string' ||
+      !/^[a-zA-Z0-9_-]{4,128}$/.test(workRecordId) ||
       typeof amountInr !== 'number' ||
       !Number.isFinite(amountInr) ||
       amountInr < 1
     ) {
-      res.status(400).json({ error: 'Invalid payment order parameters.' });
+      res.status(400).json({ error: 'Valid payment, attendance, worker, project, and amount details are required.' });
+      return;
+    }
+
+    // Never trust client-submitted wage, worker, project, or attendance ownership.
+    // Re-read the attendance record under the caller's Firebase identity and Firestore rules.
+    const attendanceResult = await fetchAuthoritativeAttendanceDoc(workRecordId, req.authToken!);
+    if (!attendanceResult.ok || !attendanceResult.doc) {
+      res.status(attendanceResult.forbidden ? 403 : attendanceResult.notFound ? 404 : 503).json({
+        error: attendanceResult.error || 'Unable to verify the authoritative attendance record.',
+      });
+      return;
+    }
+
+    const attendance = attendanceResult.doc;
+    const authoritativeAmount = attendance.wageEarnedInr;
+    const amountMatches =
+      Number.isFinite(authoritativeAmount) &&
+      Math.round(authoritativeAmount * 100) === Math.round(amountInr * 100);
+    const recordMatches =
+      attendance.workerId === workerId &&
+      attendance.projectId === projectId &&
+      attendance.contractorId === req.user!.uid &&
+      attendance.otpVerified === true &&
+      (attendance.locked === true || attendance.status === 'Verified');
+
+    if (!recordMatches || !amountMatches) {
+      res.status(403).json({
+        error: 'Payment rejected: the authenticated contractor, worker, project, verified attendance, or wage amount does not match the authoritative record.',
+      });
+      return;
+    }
+
+    // A worker linked-account ID is a privileged payout destination and must never
+    // be accepted from the browser. Direct Route transfers remain disabled until
+    // the destination is resolved from a server-controlled, verified mapping.
+    if (envConfig.razorpayRouteEnabled) {
+      res.status(409).json({
+        error: 'Direct worker transfers are not enabled for this request. A server-verified linked-account mapping is required.',
+      });
       return;
     }
 
     const orderResult = await createWagePaymentOrder({
       internalPaymentId,
-      amountInr,
-      workerId,
+      amountInr: authoritativeAmount,
+      workerId: attendance.workerId,
       contractorId: req.user!.uid,
-      projectId,
-      workRecordId: typeof workRecordId === 'string' ? workRecordId.slice(0, 128) : undefined,
-      workerLinkedAccountId:
-        typeof workerLinkedAccountId === 'string' ? workerLinkedAccountId.slice(0, 64) : undefined,
+      projectId: attendance.projectId,
+      workRecordId,
     });
 
     if (!orderResult.configured) {
