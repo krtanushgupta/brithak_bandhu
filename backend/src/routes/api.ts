@@ -1,5 +1,5 @@
 import express from 'express';
-import { getPublicConfigStatus } from '../config/env.ts';
+import { envConfig, getPublicConfigStatus } from '../config/env.ts';
 import { requireFirebaseAuth, verifyFirebaseIdToken } from '../middleware/auth.ts';
 import {
   createWagePaymentOrder,
@@ -31,6 +31,7 @@ import {
 import {
   fetchAuthoritativeAttendanceDoc,
   fetchCallerPrivateContactPhone,
+  fetchAuthenticatedAgnesProfile,
 } from '../services/firestoreRest.ts';
 import {
   askAgnesAssistant,
@@ -40,6 +41,22 @@ import {
 } from '../services/agnesService.ts';
 
 export const apiRouter = express.Router();
+
+async function resolveAgnesProfile(req: express.Request, res: express.Response) {
+  const uid = req.user?.uid;
+  const token = req.authToken;
+  if (!uid || !token) {
+    res.status(401).json({ error: 'Authenticated Firebase identity is required.' });
+    return null;
+  }
+  const result = await fetchAuthenticatedAgnesProfile(uid, token);
+  if (!result.ok) {
+    res.status(403).json({ error: result.error });
+    return null;
+  }
+  return result.profile;
+}
+
 
 // Safe configuration status (never returns secrets)
 apiRouter.get('/system/config-status', (_req, res) => {
@@ -358,7 +375,6 @@ apiRouter.post('/payments/create-order', async (req, res) => {
       workerId,
       projectId,
       workRecordId,
-      workerLinkedAccountId,
     } = req.body as Record<string, unknown>;
 
     if (
@@ -368,23 +384,62 @@ apiRouter.post('/payments/create-order', async (req, res) => {
       !/^[a-zA-Z0-9_-]{4,128}$/.test(workerId) ||
       typeof projectId !== 'string' ||
       !/^[a-zA-Z0-9_-]{4,128}$/.test(projectId) ||
+      typeof workRecordId !== 'string' ||
+      !/^[a-zA-Z0-9_-]{4,128}$/.test(workRecordId) ||
       typeof amountInr !== 'number' ||
       !Number.isFinite(amountInr) ||
       amountInr < 1
     ) {
-      res.status(400).json({ error: 'Invalid payment order parameters.' });
+      res.status(400).json({ error: 'Valid payment, attendance, worker, project, and amount details are required.' });
+      return;
+    }
+
+    // Never trust client-submitted wage, worker, project, or attendance ownership.
+    // Re-read the attendance record under the caller's Firebase identity and Firestore rules.
+    const attendanceResult = await fetchAuthoritativeAttendanceDoc(workRecordId, req.authToken!);
+    if (!attendanceResult.ok || !attendanceResult.doc) {
+      res.status(attendanceResult.forbidden ? 403 : attendanceResult.notFound ? 404 : 503).json({
+        error: attendanceResult.error || 'Unable to verify the authoritative attendance record.',
+      });
+      return;
+    }
+
+    const attendance = attendanceResult.doc;
+    const authoritativeAmount = attendance.wageEarnedInr;
+    const amountMatches =
+      Number.isFinite(authoritativeAmount) &&
+      Math.round(authoritativeAmount * 100) === Math.round(amountInr * 100);
+    const recordMatches =
+      attendance.workerId === workerId &&
+      attendance.projectId === projectId &&
+      attendance.contractorId === req.user!.uid &&
+      attendance.otpVerified === true &&
+      (attendance.locked === true || attendance.status === 'Verified');
+
+    if (!recordMatches || !amountMatches) {
+      res.status(403).json({
+        error: 'Payment rejected: the authenticated contractor, worker, project, verified attendance, or wage amount does not match the authoritative record.',
+      });
+      return;
+    }
+
+    // A worker linked-account ID is a privileged payout destination and must never
+    // be accepted from the browser. Direct Route transfers remain disabled until
+    // the destination is resolved from a server-controlled, verified mapping.
+    if (envConfig.razorpayRouteEnabled) {
+      res.status(409).json({
+        error: 'Direct worker transfers are not enabled for this request. A server-verified linked-account mapping is required.',
+      });
       return;
     }
 
     const orderResult = await createWagePaymentOrder({
       internalPaymentId,
-      amountInr,
-      workerId,
+      amountInr: authoritativeAmount,
+      workerId: attendance.workerId,
       contractorId: req.user!.uid,
-      projectId,
-      workRecordId: typeof workRecordId === 'string' ? workRecordId.slice(0, 128) : undefined,
-      workerLinkedAccountId:
-        typeof workerLinkedAccountId === 'string' ? workerLinkedAccountId.slice(0, 64) : undefined,
+      projectId: attendance.projectId,
+      workRecordId,
     });
 
     if (!orderResult.configured) {
@@ -648,44 +703,28 @@ apiRouter.post('/verification/confirm-otp', (req, res) => {
 // --- Agnes AI Hybrid Moderator, Mediator & Vision ---
 apiRouter.post('/agnes/assist', async (req, res) => {
   try {
-    const { role, userName, message, history, contextSummary } = req.body as Record<
-      string,
-      unknown
-    >;
-    if (
-      (role !== 'builder' && role !== 'contractor' && role !== 'worker') ||
-      typeof message !== 'string' ||
-      message.trim().length === 0 ||
-      message.length > 2000
-    ) {
-      res.status(400).json({ error: 'Valid role and message (max 2000 chars) are required.' });
+    const profile = await resolveAgnesProfile(req, res);
+    if (!profile) return;
+    const { message, history, contextSummary } = req.body as Record<string, unknown>;
+    if (typeof message !== 'string' || message.trim().length === 0 || message.length > 2000) {
+      res.status(400).json({ error: 'A message (max 2000 chars) is required.' });
       return;
     }
-
     const safeHistory = Array.isArray(history)
-      ? history
-          .filter(
-            (h): h is { sender: 'user' | 'agnes'; text: string } =>
-              Boolean(h) &&
-              typeof h === 'object' &&
-              ((h as { sender?: string }).sender === 'user' ||
-                (h as { sender?: string }).sender === 'agnes') &&
-              typeof (h as { text?: string }).text === 'string',
-          )
-          .slice(-8)
+      ? history.filter((h): h is { sender: 'user' | 'agnes'; text: string } =>
+          Boolean(h) && typeof h === 'object' &&
+          ((h as { sender?: string }).sender === 'user' || (h as { sender?: string }).sender === 'agnes') &&
+          typeof (h as { text?: string }).text === 'string').slice(-8)
       : [];
-
     const result = await askAgnesAssistant({
-      role,
-      userName: typeof userName === 'string' && userName.trim() ? userName.slice(0, 80) : 'User',
+      role: profile.role,
+      userName: profile.displayName,
       message: message.trim(),
       history: safeHistory,
-      contextSummary:
-        contextSummary && typeof contextSummary === 'object'
-          ? (contextSummary as Record<string, unknown>)
-          : {},
+      contextSummary: contextSummary && typeof contextSummary === 'object' && !Array.isArray(contextSummary)
+        ? contextSummary as Record<string, unknown>
+        : {},
     });
-
     res.json(result);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Agnes assistant unavailable';
@@ -695,23 +734,18 @@ apiRouter.post('/agnes/assist', async (req, res) => {
 
 apiRouter.post('/agnes/moderate', async (req, res) => {
   try {
-    const { scope, role, records } = req.body as Record<string, unknown>;
-    if (
-      (role !== 'builder' && role !== 'contractor' && role !== 'worker') ||
-      typeof scope !== 'string' ||
-      !records ||
-      typeof records !== 'object'
-    ) {
-      res.status(400).json({ error: 'Valid scope, role, and records object are required.' });
+    const profile = await resolveAgnesProfile(req, res);
+    if (!profile) return;
+    const { scope, records } = req.body as Record<string, unknown>;
+    if (typeof scope !== 'string' || !records || typeof records !== 'object' || Array.isArray(records)) {
+      res.status(400).json({ error: 'A valid scope and records object are required.' });
       return;
     }
-
     const result = await runAgnesModeration({
       scope: scope.slice(0, 120),
-      role,
+      role: profile.role,
       records: records as Record<string, unknown>,
     });
-
     res.json(result);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Agnes moderation audit failed';
@@ -721,26 +755,14 @@ apiRouter.post('/agnes/moderate', async (req, res) => {
 
 apiRouter.post('/agnes/mediate', async (req, res) => {
   try {
-    const {
-      disputeTitle,
-      disputeCategory,
-      claimDescription,
-      disputedAmountInr,
-      attendanceRecords,
-      workRecords,
-      paymentRecords,
-    } = req.body as Record<string, unknown>;
-
-    if (
-      typeof disputeTitle !== 'string' ||
-      typeof disputeCategory !== 'string' ||
-      typeof claimDescription !== 'string' ||
-      claimDescription.trim().length < 5
-    ) {
+    if (!(await resolveAgnesProfile(req, res))) return;
+    const { disputeTitle, disputeCategory, claimDescription, disputedAmountInr,
+      attendanceRecords, workRecords, paymentRecords } = req.body as Record<string, unknown>;
+    if (typeof disputeTitle !== 'string' || typeof disputeCategory !== 'string' ||
+        typeof claimDescription !== 'string' || claimDescription.trim().length < 5) {
       res.status(400).json({ error: 'Complete dispute details are required for mediation.' });
       return;
     }
-
     const result = await runAgnesMediation({
       disputeTitle: disputeTitle.slice(0, 160),
       disputeCategory: disputeCategory.slice(0, 80),
@@ -750,7 +772,6 @@ apiRouter.post('/agnes/mediate', async (req, res) => {
       workRecords: Array.isArray(workRecords) ? workRecords.slice(0, 25) : [],
       paymentRecords: Array.isArray(paymentRecords) ? paymentRecords.slice(0, 25) : [],
     });
-
     res.json(result);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Agnes mediation failed';
@@ -760,28 +781,16 @@ apiRouter.post('/agnes/mediate', async (req, res) => {
 
 apiRouter.post('/agnes/vision', async (req, res) => {
   try {
-    const { inspectionType, imageBase64, mimeType, claimNote } = req.body as Record<
-      string,
-      unknown
-    >;
-
-    if (
-      (inspectionType !== 'work_proof' && inspectionType !== 'identity_document_assist') ||
-      typeof imageBase64 !== 'string' ||
-      typeof mimeType !== 'string' ||
-      typeof claimNote !== 'string'
-    ) {
+    if (!(await resolveAgnesProfile(req, res))) return;
+    const { inspectionType, imageBase64, mimeType, claimNote } = req.body as Record<string, unknown>;
+    if ((inspectionType !== 'work_proof' && inspectionType !== 'identity_document_assist') ||
+        typeof imageBase64 !== 'string' || typeof mimeType !== 'string' || typeof claimNote !== 'string') {
       res.status(400).json({ error: 'Invalid Agnes Vision inspection payload.' });
       return;
     }
-
     const result = await runAgnesVision({
-      inspectionType,
-      imageBase64,
-      mimeType,
-      claimNote: claimNote.slice(0, 500),
+      inspectionType, imageBase64, mimeType, claimNote: claimNote.slice(0, 500),
     });
-
     res.json(result);
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Agnes Vision inspection failed';

@@ -166,3 +166,56 @@ export async function fetchCallerPrivateContactPhone(
     return null;
   }
 }
+
+
+export interface AuthenticatedAgnesProfile {
+  uid: string;
+  displayName: string;
+  role: 'builder' | 'contractor' | 'worker';
+}
+
+/**
+ * Resolve Agnes identity from the caller's own Firestore user document.
+ * The browser must not be allowed to choose its own role or display name.
+ */
+export async function fetchAuthenticatedAgnesProfile(
+  uid: string,
+  callerBearerToken: string,
+): Promise<{ ok: true; profile: AuthenticatedAgnesProfile } | { ok: false; error: string }> {
+  const url = buildDocumentUrl(`users/${uid}`);
+  if (!url) return { ok: false, error: 'Firestore project configuration is unavailable.' };
+
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${callerBearerToken}` },
+    });
+    if (res.status === 401 || res.status === 403) {
+      return { ok: false, error: 'You are not authorized to read your account profile.' };
+    }
+    if (res.status === 404) {
+      return { ok: false, error: 'Your account profile was not found.' };
+    }
+    if (!res.ok) {
+      return { ok: false, error: `Unable to resolve account profile (HTTP ${res.status}).` };
+    }
+
+    const body = (await res.json()) as FirestoreRestDoc;
+    const fields = body.fields || {};
+    const role = readStr(fields, 'accountType');
+    if (role !== 'builder' && role !== 'contractor' && role !== 'worker') {
+      return { ok: false, error: 'Your account has no valid Agnes role.' };
+    }
+
+    return {
+      ok: true,
+      profile: {
+        uid,
+        displayName: readStr(fields, 'displayName') || 'User',
+        role,
+      },
+    };
+  } catch {
+    return { ok: false, error: 'Unable to reach Firestore to resolve your account profile.' };
+  }
+}
